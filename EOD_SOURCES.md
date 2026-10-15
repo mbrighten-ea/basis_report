@@ -1,5 +1,120 @@
 # Minimal EOD extractor
 
+## 15 October 2026 review (schema 2)
+
+The review findings below supersede the initial audit where new sources were
+found. The original example and raw snapshot remain unchanged. Revised example:
+`.agent/eod-reviewed-final-2026-10-14.json`, with adjacent `.snapshot.json`.
+Read-only discovery preceded these corrections; no external files were changed.
+
+### Price benchmark and historical availability
+
+November 2026 fixed-delivery comparison, source observation dates (not report
+publication dates):
+
+| Source / field | 13 October | 14 October | Archived at 14 October 22:59:59 UTC |
+| --- | ---: | ---: | --- |
+| Existing CME-labelled `2026-11-01\SETT` | 87.223 | 87.138 | Both present |
+| `ice\eodfut\159\Futures\TFM\2026\11\settle_price` | 87.223 | 87.138 | Only 13 October present; 14 October is in latest data |
+| Same ICE contract, `close_price` | 86.825 | 87.670 | Only 13 October present; 14 October is in latest data |
+| `eex2\future\month\ttf\settlement_price\future_month_1` | unavailable | unavailable | Stopped before this period |
+| `teams\external_data\bloomberg\forwards\time_series\2026-11-01\TZT_Comdty` (`PX_LAST`) | unavailable | unavailable | No observations for tested dates |
+
+The supplied approximate published 14 October price, 86.85, is 0.288 below the
+settlement. Neither tested 14 October ICE field reproduces it. The 13 October
+close is nearby but does not prove a date mismatch or the commentary's quote
+definition. The actual 13 October commentary figure and publication timestamps
+were not supplied or located. No source was switched and no intraday price was
+invented. Matching CME/ICE values are corroboration, not proof of independent
+upstream sources or of the commentary's authoritative benchmark.
+
+ICE Shooju metadata incorrectly labels TFM `usd_MWh`; the official
+[ICE Endex TTF contract specification](https://greentrace.ice.com/api/productguide/spec/27996665/pdf)
+quotes EUR/MWh. This conflict is another reason not to substitute the ICE feed
+silently. Audit responses are retained in
+`.agent/eod-review-price-evidence.json`, with exact query cutoffs and metadata.
+
+For the CME-labelled source, 14 October settlement is absent at 15:00, 17:00 and
+20:00 UTC, but present at 22:59:59 UTC. This brackets **retained Shooju archive
+availability**, not exchange publication. It cannot reconstruct an earlier EOD
+using the late-day value. `--publication-at` now caps the default archive cutoff;
+an explicit later `--as-of` is rejected. Unknown publication time remains null,
+and publication-time reconstruction remains unverified even when an archive
+returns data. Catalogue update times are not substituted for source release times.
+`date_to_max=-1d` is no longer treated as a historical release calendar; without
+a verified release schedule the extractor does not claim observations are not due.
+
+### Forecasts, physical data and positioning
+
+- Distinct archive snapshots exist at 8 October and 14 October. March 2027
+  storage is 24.076722 versus 23.864674 bcm; March TTF is 76.697 versus 74.697
+  EUR/MWh. The TTF snapshot IDs are `3deeefbd-0366-46d7-b6e9-65a659d21671`
+  and `5b8271ef-eed0-4741-8a01-1641f5f55aef`. These are available versions,
+  **not verified approved releases**. All model values are now under
+  `forecasts.unverified_archive`, with `usable_for_drafting=false`. EA-minus-market
+  comparison is removed. Approved-vintage revisions remain null.
+- Inventory is 80,537.0527 mcm on 12 October (two-day observation lag), with
+  +111.1329 mcm day-on-day and +1,001.2970 mcm from 5 to 12 October. Seven-day
+  stock-level averages were removed; positive changes mean inventory builds,
+  not measured injections. ENTSOG withdrawal is -113.9772 mcm on 12 October.
+  It does not equal the negative GIE stock change: on 11 October the figures
+  are -149.8977 versus -248.2093 mcm. Sign/netting and country definitions cannot
+  be resolved from metadata. The series is explicitly unusable for drafting;
+  no observed-stock versus model-carryout comparison is made.
+- Storage fill alternatives `Europe_storage_underground_percentage_full` and
+  the existing EA percentage feed have no recent observations. The EA capacity
+  feed has 110.5116 bcm on 12 October, but matching facility/geography coverage
+  cannot be verified from the available workbook copies. No percentage is
+  manufactured from this ratio; consistent EU+UK coverage remains blocked.
+- National LNG actuals are current under the existing EU dashboard mapping.
+  `physical.lng.nwe5` sums UK/NL/BE/FR/DE daily mcm only where all five have the
+  same observation date; missing components are never zero-filled. This sum
+  explicitly includes Germany and is not the old four-country NW EU GIE
+  aggregate or all-Europe sendout. Daily volume units remain mcm; seven-day
+  means describe average daily volumes. The stale Europe aggregate stays null.
+- `teams\weather\ea_model\europe\DE_HDD_forecast` has current archived daily
+  forecasts, unit C, and identifies `energyaspects/eu_hdd_forecast` as its source
+  repository. It is included as Germany only, with issue time unverified and
+  drafting disabled. Other national forecasts exist, but verified NWE weights,
+  normal and comparable model-run identities are absent. The stale dashboard
+  NWE forecast is moved to `archived_mean7`; its usable mean is null.
+- QA maximum: `teams\ea_qa\paper_balance\ttf\maximum_cta_position\0`, daily,
+  lots, 20,775.9748 on 13 October. CTA net estimated position is 19,988.5711 lots.
+  Their fraction is 0.9621003 (96.21003% by calculation). This matches the raw
+  `percent_of_maximum_cta_position\0` series throughout 7–13 October, although
+  that series has conflicting units (`number_of` versus client `pct`). The
+  extractor derives a **fraction** only for matching dates and nonempty run IDs.
+- Trigger series `flipping_level\1` through `flipping_level\16` are daily
+  strategy-specific EUR/MWh calculations; strategy 1 is 82.96425 on 13 October.
+  They are documented rather than picking one arbitrary strategy as a market
+  trigger. CTA/discretionary/maximum are model estimates, not reported holdings.
+  Crowdedness is daily, source `pct`, raw 0.72482394; its percentage versus
+  fractional-rank scaling remains unverified and it is disabled for drafting.
+  All positioning release dates remain unknown; no Friday rule is assumed.
+- Curves now label `Q1_2027` and `winter_2027-2028` explicitly and retain all
+  delivery months. M1-M2 is November minus December: +0.102 EUR/MWh on 14 October;
+  its previous-session change is -0.073. Both differences use fixed deliveries,
+  with missing quotes propagated. Seasonal values remain monthly strips.
+
+The output is a partial evidence pack for supervised analysis, **not suitable for
+unattended EOD drafting**. JSON declares this explicitly. Price benchmark,
+publication time, approved model vintages, storage definitions, crowdedness scale
+and weather issuance remain unresolved; stale/unverified fields carry local
+status flags in addition to the shared quality lists. Schema 2 intentionally
+changes forecast nesting and curve labels to prevent ambiguous consumption.
+
+Review validation: nine offline tests passed; the fresh 14 October extraction
+and deterministic replay passed, with no retrieval/metadata errors and valid
+source references. Publication lookahead and replay-cutoff rejection checks
+passed. The revised JSON is 11,813 bytes; raw snapshots retain precision. NWE5
+sendout is 187.4101 mcm on 13 October, seven-day average 199.8080 and week-on-week
+average change -5.8214 mcm per daily period. Germany HDD forecast mean for
+15–21 October is 7.1237 C degree-days, with issue time still unverified.
+QA ratio equality was checked on all five available sessions from 7–13 October
+(maximum error zero); exact model/QA responses are retained in
+`.agent/eod-review-model-evidence.json`. Basis SHA-256 is unchanged from below;
+no Basis code or pre-existing staged entries were modified.
+
 Read-only source audit completed 15 October 2026 before implementation. The
 existing `extract_basis.py`, README, launcher and workbooks were left unchanged.
 No packages, external repository scripts, dashboards or Shooju records were changed.

@@ -28,7 +28,12 @@ DAILY = {
     'cta': (QA + r'speculative_length\cta', 'number_of'),
     'discretionary': (QA + r'speculative_length\discretionary', 'number_of'),
     'crowdedness': (QA + r'crowdedness\crowdedness', 'pct'),
+    'cta_max': (QA + r'maximum_cta_position\0', 'number_of'),
+    'hdd_de': (r'teams\weather\ea_model\europe\DE_HDD_forecast', 'C'),
 }
+# Catalogue-confirmed national daily feeds; an explicit NWE5 sum, not Europe.
+DAILY.update({'lng_' + country: (DASH + country + '_lng_sendout_actual', 'mcm')
+              for country in ('uk', 'nl', 'be', 'fr', 'de')})
 BALANCE = {key: (EUR + 'EU_balance\\' + suffix, 'bcm') for key, suffix in [
     ('supply', 'europe_total_supply'), ('demand', 'europe_total_demand'),
     ('lng', 'europe_lng_imports'), ('storage_call', 'europe_total_call_on_storage'),
@@ -78,8 +83,8 @@ def contracts(trade):
                      for y in range(trade.year, trade.year + 3) for m in (4, 10)
                      if pd.Timestamp(year=y, month=m, day=1) > pd.Timestamp(trade))[:2]
     groups = {'nearby': pd.date_range(first, periods=3, freq='MS'),
-              'quarter': pd.date_range(quarter, periods=3, freq='MS')}
-    groups.update({('summer_' if s.month == 4 else 'winter_') + str(s.year):
+              f'Q{quarter.quarter}_{quarter.year}': pd.date_range(quarter, periods=3, freq='MS')}
+    groups.update({('summer_' + str(s.year) if s.month == 4 else f'winter_{s.year}-{s.year + 1}'):
                    pd.date_range(s, periods=6, freq='MS') for s in seasons})
     return groups
 
@@ -100,7 +105,7 @@ def collect(conn, report, trade, cutoff):
         try:
             monthly = key.startswith('balance_')
             end = max(months) + pd.offsets.MonthEnd() if monthly else pd.Timestamp(report)
-            if key == 'hdd':
+            if key in ('hdd', 'hdd_de'):
                 end = pd.Timestamp(report) + pd.DateOffset(days=14)
             record = fetch(conn, sid, cutoff, (pd.Timestamp(trade) - pd.DateOffset(days=40)).date(), end.date())
             fields = record['fields']
@@ -122,15 +127,17 @@ def collect(conn, report, trade, cutoff):
 
 def summarize(raw):
     report, trade = pd.Timestamp(raw['report_date']), pd.Timestamp(raw['trade_date'])
-    records = raw['records']
-    quality = {'missing': [], 'stale': [], 'provisional': [], 'not_yet_due': []}
+    specs = {**DAILY, **{'balance_' + k: v for k, v in BALANCE.items()}}
+    records = {k: {'sid': sid, 'fields': {'unit': unit}, 'points': {}} for k, (sid, unit) in specs.items()}
+    records.update(raw['records'])  # Old snapshots replay with new optional sources explicitly missing.
+    quality = {'missing': [], 'stale': [], 'unverified': [], 'provisional': [], 'not_yet_due': []}
     sources = {}
     data = {}
     for key, record in records.items():
         f = record['fields']
         data[key] = values(record)
         sources[key] = {'sid': record['sid'], 'unit': f.get('unit', 'eur_MWh'),
-                        'state': f.get('lifecycle_stage', 'unknown')}
+                        'state': f.get('lifecycle_stage', 'unknown'), 'frequency': f.get('frequency', 'unknown')}
         if f.get('forecast_start_date'):
             sources[key]['forecast_start'] = f['forecast_start_date'][:10]
         snap = f.get('api_obj', {}).get('snap_uuid')
@@ -148,21 +155,32 @@ def summarize(raw):
                 source['sid'] = prefix + ':' + source['sid'][len(path):]
                 break
     sources['sid_prefixes'] = prefixes
+    lng_keys = ['lng_' + c for c in ('uk', 'nl', 'be', 'fr', 'de')]
+    data['lng_nwe5'] = pd.concat([data.get(k, pd.Series(dtype=float)) for k in lng_keys], axis=1).sum(
+        axis=1, min_count=5)
+    sources['lng_nwe5'] = {'components': lng_keys, 'unit': 'mcm', 'state': 'actual',
+                           'geography': 'UK,NL,BE,FR,DE; strict same-day sum'}
 
     def daily(key, lag=2):
         series = data.get(key, pd.Series(dtype=float)).loc[:report].dropna()
         if series.empty:
             quality['missing'].append(key + ': no observations in 40-day window')
-            return {'source': key, 'value': None, 'date': None}
+            return {'source': key, 'value': None, 'date': None, 'status': 'unavailable'}
         d, v = series.index[-1], series.iloc[-1]
+        lag_days = (report - d).days
         if (report - d).days > lag:
             quality['stale'].append(key + ': observation ' + d.date().isoformat())
-        if records.get(key, {}).get('fields', {}).get('date_to_max') == '-1d':
-            quality['not_yet_due'].append(key + ': report-day observation outside source availability (-1d)')
+        # date_to_max is an access boundary, not a verified historical release schedule.
+        item = {'source': key, 'value': number(v), 'date': str(d.date()), 'lag_days': lag_days,
+                'status': 'stale' if lag_days > lag else 'available_in_archive'}
+        if key in ('inventory', 'fill'):
+            return item
         dates = pd.date_range(d - pd.DateOffset(days=6), d)
         current = complete_mean(series, dates)
         previous = complete_mean(series, pd.date_range(d - pd.DateOffset(days=13), d - pd.DateOffset(days=7)))
-        return {'source': key, 'value': number(v), 'date': str(d.date()),
+        if pd.isna(current) or pd.isna(previous):
+            quality['missing'].append(key + ': incomplete seven-day comparison window')
+        return {**item,
                 'mean7': number(current), 'mean7_dates': [str(dates[0].date()), str(d.date())],
                 'mean7_wow': number(current - previous)}
 
@@ -220,25 +238,44 @@ def summarize(raw):
 
     storage = {'inventory': daily('inventory'), 'fill': daily('fill'), 'withdrawal': daily('withdrawal')}
     storage['withdrawal']['definition'] = 'Source-labelled withdrawal; sign/netting unverified; not combined with inventories'
+    storage['withdrawal'].update(status='unverified_definition', usable_for_drafting=False)
+    quality['unverified'].append('withdrawal sign/netting and geographic comparability with inventories')
     # Stock differences are inventory changes, not a substitute for measured injection.
     inv = storage['inventory']
     if inv['date']:
         d = pd.Timestamp(inv['date'])
         inv['change1'] = number(data['inventory'].get(d) - data['inventory'].get(d - pd.DateOffset(days=1), float('nan')))
+        inv['change7'] = number(data['inventory'].get(d) - data['inventory'].get(d - pd.DateOffset(days=7), float('nan')))
+        inv['change7_dates'] = [str((d - pd.DateOffset(days=7)).date()), inv['date']]
+        inv['change_sign'] = 'positive inventory build; not measured injection'
+    storage['model_comparison'] = {'value': None, 'status': 'blocked: geography and approved vintage unverified'}
     positioning = {}
-    for key in ('cta', 'discretionary', 'crowdedness'):
+    for key in ('cta', 'discretionary', 'crowdedness', 'cta_max'):
         s = data.get(key, pd.Series(dtype=float)).loc[:report].dropna()
         item = {'source': key, 'value': None, 'observation_date': None, 'release_date': None,
-                'definition': 'EA estimated position' if key != 'crowdedness' else 'EA percentile rank; source unit pct, scale unverified'}
+                'definition': ('EA model maximum position in lots' if key == 'cta_max' else
+                    'EA estimated position in lots' if key != 'crowdedness' else
+                    'EA percentile rank; source unit pct, scale unverified')}
         if not s.empty:
             item.update(value=number(s.iloc[-1]), observation_date=str(s.index[-1].date()))
             item['change_previous'] = number(s.iloc[-1] - s.iloc[-2]) if len(s) > 1 else None
             item['previous_date'] = str(s.index[-2].date()) if len(s) > 1 else None
             if (report - s.index[-1]).days > 4:
                 quality['stale'].append(key)
+                item['status'] = 'stale'
         else:
             quality['missing'].append(key)
         positioning[key] = item
+    positioning['crowdedness'].update(status='unverified_scale', usable_for_drafting=False)
+    quality['unverified'].append('crowdedness scale; raw source values are not percent-rescaled')
+    cta, maximum = positioning['cta'], positioning['cta_max']
+    if (cta['observation_date'] and cta['observation_date'] == maximum['observation_date']
+            and maximum['value'] and records.get('cta', {}).get('fields', {}).get('api_obj', {}).get('snap_job_uuid')
+            == records.get('cta_max', {}).get('fields', {}).get('api_obj', {}).get('snap_job_uuid')
+            and records.get('cta', {}).get('fields', {}).get('api_obj', {}).get('snap_job_uuid')):
+        d = pd.Timestamp(cta['observation_date'])
+        positioning['cta_fraction_of_max'] = {'sources': ['cta', 'cta_max'], 'unit': 'fraction',
+            'date': cta['observation_date'], 'value': number(data['cta'].get(d) / data['cta_max'].get(d))}
 
     forecasts = {'approval': 'unverified; archive snapshots are not approved model vintages',
                  'revisions': None, 'months': [], 'snapshot': {}}
@@ -255,14 +292,11 @@ def summarize(raw):
     forecasts['carryout'] = {'source': 'balance_carryout', 'period': 'end of labelled month',
         'values': {d.strftime('%Y-%m'): number(data.get('balance_carryout', pd.Series(dtype=float)).get(d))
                    for d in carryout_months}}
-    if front:
-        month = pd.Timestamp(front[2:] + '-01')
-        f = records.get('balance_ttf', {}).get('fields', {}).get('forecast_start_date')
-        ea = data.get('balance_ttf', pd.Series(dtype=float)).get(month, float('nan'))
-        market = data[front].get(trade, float('nan'))
-        if f and month >= pd.Timestamp(f):
-            forecasts['ttf_front_month'] = {'sources': ['balance_ttf', front], 'contract': front[2:],
-                                           'ea_minus_market': number(ea - market)}
+    forecasts = {'status': 'unverified', 'usable_for_drafting': False, 'revisions': None,
+                 'unverified_archive': forecasts}
+    quality['unverified'].extend(['EA model approval and publication vintage; archive values quarantined',
+                                  'price benchmark versus published EOD',
+                                  'original source availability before EOD publication'])
     quality['missing'].extend(['approved current/previous balance vintages',
                               'verified EU+UK coverage and consistent y/y/five-year history',
                               'positioning release dates', 'HDD normal and comparable model runs'])
@@ -273,17 +307,38 @@ def summarize(raw):
     updated = records.get('hdd', {}).get('fields', {}).get('meta.updated_at')
     if updated and (report.date() - pd.Timestamp(updated, unit='ms').date()).days > 3:
         quality['stale'].append('hdd: source feed update older than 3 days; no revision calculated')
-    return {'meta': {'schema': 1, 'report_date': raw['report_date'], 'trade_date': raw['trade_date'],
+        weather.update(status='stale', archived_mean7=weather['mean7'], mean7=None, usable_for_drafting=False)
+    else:
+        weather.update(status='unverified_issue_time', usable_for_drafting=False)
+    de = data.get('hdd_de', pd.Series(dtype=float))
+    weather['germany'] = {'source': 'hdd_de', 'mean7': number(complete_mean(de, horizon)),
+                          'status': 'unverified_issue_time', 'geography': 'DE only; not NWE',
+                          'usable_for_drafting': False}
+    if weather['germany']['mean7'] is None:
+        weather['germany']['status'] = 'unavailable'
+        quality['missing'].append('hdd_de: incomplete forecast horizon')
+    for item in strips.values():
+        item['delivery_months'] = [k[2:] for k in item['sources']]
+    for item in spreads.values():
+        item['contracts'] = [k[2:] for k in item['sources']]
+        item['definition'] = 'first contract minus second; fixed deliveries across comparison sessions'
+    lng = daily('lng')
+    lng['nwe5'] = daily('lng_nwe5')
+    return {'meta': {'schema': 2, 'report_date': raw['report_date'], 'trade_date': raw['trade_date'],
                      'asof_utc': raw['asof_utc'] + 'Z', 'extracted_at': raw['extracted_at'],
+                     'publication_at': raw.get('publication_at'),
+                     'publication_time_reconstruction': 'unverified; archive cutoff is not proof of original source release',
+                     'suitable_for_unattended_drafting': False,
                      'archive_limit': 'retained Shooju archive; not proof of original publication; replay snapshot retained',
                      'geography': 'source-defined Europe; EU+UK membership continuity unverified',
                      'timing': 'no verified settlement publication clock; require exact trade-date observation'},
-            'prices': {'provider': 'CME settlement', 'unit': 'EUR/MWh', 'front_month': front[2:] if front else None,
+            'prices': {'provider': 'CME settlement', 'benchmark_status': 'unverified_for_published_EOD',
+                       'unit': 'EUR/MWh', 'front_month': front[2:] if front else None,
                        'date': raw['trade_date'], 'comparison_sessions': [str(d.date()) if d is not None else None for d in bases],
                        'change_order': ['previous_session', 'five_sessions'], 'contracts': price_data,
                        'strips': strips, 'strip_method': 'delivery-day-weighted monthly settlements; not direct quoted quarter/season',
                        'spreads': spreads},
-            'physical': {'storage': storage, 'lng': daily('lng'), 'norway': daily('norway'), 'weather': weather},
+            'physical': {'storage': storage, 'lng': lng, 'norway': daily('norway'), 'weather': weather},
             'forecasts': forecasts, 'positioning': positioning, 'sources': sources, 'quality': quality}
 
 
@@ -292,6 +347,7 @@ def main():
     parser.add_argument('report_date', type=date.fromisoformat)
     parser.add_argument('--trade-date', type=date.fromisoformat, help='Exact settlement session; default report date')
     parser.add_argument('--as-of', help='Timezone-aware ISO timestamp; default London end of report date, capped at now')
+    parser.add_argument('--publication-at', help='Known timezone-aware EOD publication timestamp; caps default as-of')
     parser.add_argument('--output', required=True, help='JSON path inside repository; existing files are preserved')
     parser.add_argument('--replay', help='Rebuild from saved .snapshot.json without Shooju access')
     args = parser.parse_args()
@@ -302,8 +358,17 @@ def main():
             raise ValueError('Choose a new output path; outputs/snapshots are never overwritten')
         now = datetime.now(LONDON)
         trade = args.trade_date or args.report_date
+        publication = datetime.fromisoformat(args.publication_at) if args.publication_at else None
+        if publication and (publication.tzinfo is None or publication > now
+                            or publication.astimezone(LONDON).date() != args.report_date):
+            raise ValueError('Publication must be timezone-aware, nonfuture and on the London report date')
         cutoff = datetime.fromisoformat(args.as_of) if args.as_of else min(
             datetime.combine(args.report_date, time(23, 59, 59), LONDON), now)
+        if publication:
+            if not args.as_of:
+                cutoff = min(cutoff, publication)
+            elif cutoff.tzinfo is not None and cutoff > publication:
+                raise ValueError('As-of cannot be after publication')
         if cutoff.tzinfo is None or cutoff > now or trade > args.report_date or args.report_date > now.date():
             raise ValueError('Require nonfuture dates, trade <= report, and timezone-aware as-of <= now')
         if cutoff.astimezone(LONDON).date() > args.report_date:
@@ -317,11 +382,15 @@ def main():
                 raise ValueError('Replay report/trade dates must match saved snapshot')
             if args.as_of and raw['asof_utc'] != cutoff:
                 raise ValueError('Replay as-of must match saved snapshot')
+            if publication and (raw.get('publication_at') != publication.astimezone(timezone.utc).isoformat()
+                                or raw['asof_utc'] > cutoff):
+                raise ValueError('Replay publication/cutoff must match saved snapshot')
         else:
             load_dotenv(ROOT / '.env' if (ROOT / '.env').exists() else Path.home() / '.env')
             conn = shooju.Connection(server=os.environ['SHOOJU_SERVER'], user=os.environ['SHOOJU_USER'],
                                      api_key=os.environ['SHOOJU_KEY'])
             raw = collect(conn, args.report_date, trade, cutoff)
+            raw['publication_at'] = publication.astimezone(timezone.utc).isoformat() if publication else None
         result = summarize(raw)
         output.parent.mkdir(parents=True, exist_ok=True)
         if not args.replay:

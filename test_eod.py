@@ -74,9 +74,44 @@ class Calculations(unittest.TestCase):
             raw['records']['p_' + d.strftime('%Y-%m')] = {
                 'sid': str(d), 'fields': {}, 'points': {'2026-10-14T00:00:00': v}}
         out = e.summarize(raw)
-        self.assertEqual(out['prices']['strips']['quarter']['value'], 23.4444)
+        self.assertEqual(out['prices']['strips']['Q1_2027']['value'], 23.4444)
         del raw['records']['p_2027-02']
-        self.assertIsNone(e.summarize(raw)['prices']['strips']['quarter']['value'])
+        self.assertIsNone(e.summarize(raw)['prices']['strips']['Q1_2027']['value'])
+
+    def test_stock_changes_and_unverified_data_quarantined(self):
+        raw = fixture()
+        raw['records']['inventory']['points'] = dict(raw['records']['norway']['points'])
+        raw['records']['hdd']['fields']['meta.updated_at'] = 1
+        out = e.summarize(raw)
+        inv = out['physical']['storage']['inventory']
+        self.assertNotIn('mean7', inv)
+        self.assertEqual((inv['change1'], inv['change7']), (1, 7))
+        self.assertEqual(inv['change7_dates'], ['2026-10-07', '2026-10-14'])
+        self.assertFalse(out['forecasts']['usable_for_drafting'])
+        self.assertNotIn('ttf_front_month', out['forecasts']['unverified_archive'])
+        self.assertFalse(out['physical']['storage']['withdrawal']['usable_for_drafting'])
+        self.assertFalse(out['positioning']['crowdedness']['usable_for_drafting'])
+        self.assertIsNone(out['physical']['weather']['mean7'])
+        self.assertFalse(out['meta']['suitable_for_unattended_drafting'])
+        self.assertIn('winter_2027-2028', out['prices']['strips'])
+
+    def test_nwe_sum_requires_matching_daily_components(self):
+        raw = fixture()
+        for country in ('uk', 'nl', 'be', 'fr', 'de'):
+            raw['records']['lng_' + country]['points'] = dict(raw['records']['norway']['points'])
+        out = e.summarize(raw)
+        self.assertEqual(out['physical']['lng']['nwe5']['value'], 65)
+        del raw['records']['lng_nl']['points']['2026-10-10T00:00:00']
+        self.assertIsNone(e.summarize(raw)['physical']['lng']['nwe5']['mean7'])
+
+    def test_cta_ratio_needs_matching_run_and_date(self):
+        raw = fixture()
+        for key in ('cta', 'cta_max'):
+            raw['records'][key]['fields']['api_obj'] = {'snap_job_uuid': 'same_run'}
+        raw['records']['cta_max']['points'] = {'2026-10-13T00:00:00': 10}
+        self.assertEqual(e.summarize(raw)['positioning']['cta_fraction_of_max']['value'], .5)
+        raw['records']['cta_max']['fields']['api_obj']['snap_job_uuid'] = 'other_run'
+        self.assertNotIn('cta_fraction_of_max', e.summarize(raw)['positioning'])
 
     def test_replay_deterministic_and_output_boundary(self):
         raw = fixture()
