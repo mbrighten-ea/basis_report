@@ -1,5 +1,34 @@
 # Minimal EOD extractor
 
+## Latest agreed policy: Thursday cutoffs (schema 3)
+
+Live prices now use verified fixed-delivery ICE TFM `settle_price` series under
+`ice\eodfut\159\Futures\TFM\YEAR\MONTH\settle_price`. The raw Shooju USD
+unit error is retained and annotated; the verified TFM unit is EUR/MWh per ICE
+specification 27996665. No CME or commentary-price matching fallback is used.
+EEX has no verified current fixed-contract mapping. Missing settlements produce
+nulls and quality flags, with exit 0 so other sections still complete.
+
+Balance reads use the latest retained `@asof` version at the exact cutoff, not
+a calendar-derived Thursday. A selected physical run must have a common job
+identity and complete six-month monthly bcm inputs. TTF forecasts have their
+own source vintage. `--previous-snapshot <earlier .snapshot.json>` supplies a
+baseline: retain it if the run is unchanged or the candidate is incomplete;
+calculate diagnostic differences only when a different complete run is present.
+All unverified forecasts and differences remain quarantined from drafting.
+
+Validation on 15 October 2026: both 13:30 and 14:20 Europe/London select archive
+job **30225280**, UUID `5f4c97c0-4a4a-4204-8cc3-ae85576d3420`, unchanged from
+the 14 October baseline. This run first appears between the tested 12 October
+16:00 and 18:00 UTC cutoffs; its editorial vintage/publication remains unknown.
+No new Thursday run is present at either tested cutoff, so revisions stay null.
+Today's settlements are null at both cutoffs; physical/QA sections complete.
+Outputs: `.agent/eod-thursday-1330-final.json` and
+`.agent/eod-thursday-1420-final.json`; live raw snapshots have matching
+`-verified.snapshot.json` filenames. Eleven tests, including new/unchanged/
+partial model uploads and ICE metadata/missing quotes, pass. A real post-arrival
+Thursday revision remains untested because that run is not yet available.
+
 ## 15 October 2026 review (schema 2)
 
 The review findings below supersede the initial audit where new sources were

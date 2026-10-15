@@ -2,6 +2,7 @@
 import copy
 import json
 import unittest
+from types import SimpleNamespace
 
 import pandas as pd
 import extract_eod as e
@@ -24,6 +25,55 @@ def fixture():
 
 
 class Calculations(unittest.TestCase):
+    def test_balance_vintage_retained_until_new_complete_run(self):
+        def balance(raw, job, level):
+            for key, (sid, unit) in e.BALANCE.items():
+                if key == 'ttf':
+                    continue
+                raw['records']['balance_' + key] = {
+                    'sid': sid, 'fields': {'unit': unit, 'frequency': 'monthly', 'lifecycle_stage': 'forecast',
+                        'api_obj': {'snap_uuid': key + job, 'snap_job_uuid': job, 'snap_shooju_job_id': job}},
+                    'points': {d.isoformat(): level for d in pd.date_range('2026-10-01', periods=6, freq='MS')}}
+            return raw
+        prior = balance(fixture(), 'old', 10)
+        raw = balance(fixture(), 'old', 20)
+        raw['previous_balance'] = {'asof_utc': '2026-10-13T22:59:59', 'records': prior['records']}
+        out = e.summarize(raw)['forecasts']
+        self.assertEqual(out['selection'], 'unchanged_from_previous')
+        self.assertEqual(out['unverified_archive']['snapshot']['supply']['values'], [10] * 6)
+        self.assertIsNone(out['unverified_archive']['revisions'])
+        balance(raw, 'new', 20)
+        out = e.summarize(raw)['forecasts']
+        self.assertEqual(out['selected_vintage']['job_uuid'], 'new')
+        self.assertEqual(out['unverified_archive']['revisions']['values']['supply'], [10] * 6)
+        self.assertIsNone(out['revisions'])  # Unapproved archive differences stay quarantined.
+        self.assertFalse(out['usable_for_drafting'])
+        raw['records']['balance_demand']['fields']['api_obj']['snap_job_uuid'] = 'partial_upload'
+        out = e.summarize(raw)['forecasts']
+        self.assertEqual(out['selection'], 'retained_previous_valid_run')
+        self.assertEqual(out['selected_vintage']['job_uuid'], 'old')
+        self.assertIsNone(out['unverified_archive']['revisions'])
+
+    def test_ice_source_validation_and_missing_settlement(self):
+        queries = []
+        def read(query, **kwargs):
+            queries.append(query)
+            sid = query.split('"')[1]
+            if not sid.startswith(e.PRICE_PREFIX):
+                return {'fields': {}, 'points': pd.Series(dtype=float)}
+            year, month = sid.split('\\')[-3:-1]
+            return {'fields': {'source': 'ICE', 'code_id': 'TFM', 'unit': 'usd_MWh',
+                'economic_property_subtype': 'settlement', 'contract_obj': {'id': r'TFM\Price',
+                'contract_date': f'{year}-{int(month):02}-01T00:00:00'}}, 'points': pd.Series(dtype=float)}
+        raw = e.collect(SimpleNamespace(get_series=read), e.date(2026, 10, 15),
+                        e.date(2026, 10, 15), '2026-10-15T12:30:00')
+        self.assertEqual(raw['records']['p_2026-11']['verified_unit'], 'eur_MWh')
+        self.assertNotIn('p_2026-11', raw['errors'])
+        out = e.summarize(raw)
+        self.assertIsNone(out['prices']['contracts']['2026-11']['value'])
+        self.assertEqual(out['prices']['provider'], 'ICE TFM settlement')
+        self.assertFalse(any('cme' in q.lower() for q in queries))
+
     def test_sessions_and_fixed_contract(self):
         out = e.summarize(fixture())
         self.assertEqual(out['prices']['comparison_sessions'], ['2026-10-13', '2026-10-07'])
