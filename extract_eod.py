@@ -34,6 +34,24 @@ DAILY = {
 # Catalogue-confirmed national daily feeds; an explicit NWE5 sum, not Europe.
 DAILY.update({'lng_' + country: (DASH + country + '_lng_sendout_actual', 'mcm')
               for country in ('uk', 'nl', 'be', 'fr', 'de')})
+STORAGE = {country + '_' + metric: (EUR + country.upper() + '_storage_underground_' + suffix, unit)
+           for country in ('de', 'nl') for metric, suffix, unit in (
+               ('inventory', 'stock_level_mcm', 'mcm'), ('fill', 'percentage_full', 'pct'))}
+QUANT = {'active_contract': (QA + 'active_contract', 'YYYYMM')}
+QUANT.update({f'{name}_{i}': (QA + folder + '\\' + str(i), unit)
+              for i in range(1, 17) for name, folder, unit in (
+                  ('trigger', 'flipping_level', 'eur_MWh'), ('flow', 'flow_to_trade', 'number_of'))})
+DAILY.update(STORAGE)
+DAILY.update(QUANT)
+SCOPES = {'inventory': 'source-defined Europe underground storage; EU+UK continuity unverified',
+          'fill': 'source-defined Europe underground storage; EU+UK continuity unverified',
+          'lng': 'source-defined European LNG sendout aggregate; includes UK; country coverage not independently fixed',
+          'norway': 'Gassco Norwegian pipeline deliveries; continental Europe and UK may be included; destination split unverified',
+          'hdd': 'source-defined NWE', 'hdd_de': 'Germany'}
+SCOPES.update({'lng_' + c: country + ' LNG sendout' for c, country in (
+    ('uk', 'UK'), ('be', 'Belgium'), ('nl', 'Netherlands'), ('fr', 'France'), ('de', 'Germany'))})
+SCOPES.update({key: ('Germany' if key.startswith('de_') else 'Netherlands') + ' underground storage'
+               for key in STORAGE})
 BALANCE = {key: (EUR + 'EU_balance\\' + suffix, 'bcm') for key, suffix in [
     ('supply', 'europe_total_supply'), ('demand', 'europe_total_demand'),
     ('lng', 'europe_lng_imports'), ('storage_call', 'europe_total_call_on_storage'),
@@ -130,7 +148,15 @@ def collect(conn, report, trade, cutoff):
             end = max(months) + pd.offsets.MonthEnd() if monthly else pd.Timestamp(report)
             if key in ('hdd', 'hdd_de'):
                 end = pd.Timestamp(report) + pd.DateOffset(days=14)
-            record = fetch(conn, sid, cutoff, (pd.Timestamp(trade) - pd.DateOffset(days=40)).date(), end.date())
+            start = pd.Timestamp(trade) - pd.DateOffset(days=40)
+            if key.startswith('lng') or key == 'norway':
+                september = pd.Timestamp(year=report.year, month=9, day=30)
+                if september > pd.Timestamp(report):
+                    september -= pd.DateOffset(years=1)
+                start = min(start, september - pd.DateOffset(days=6))
+            if key in STORAGE and key.endswith('inventory'):
+                start = pd.Timestamp(report) - pd.DateOffset(years=5, days=40)
+            record = fetch(conn, sid, cutoff, start.date(), end.date())
             fields = record['fields']
             if key.startswith('p_'):
                 contract = fields.get('contract_obj', {})
@@ -143,8 +169,15 @@ def collect(conn, report, trade, cutoff):
                 # TFM is EUR/MWh per ICE specification 27996665. Shooju's USD
                 # label is a verified metadata error; retain it in the raw fields.
                 record['verified_unit'] = 'eur_MWh'
+            elif key == 'active_contract':
+                if fields.get('ea_client_description') != 'TTF CTA active futures contract':
+                    raise ValueError('Active contract identity mismatch')
+                record['verified_unit'] = unit
             elif fields.get('unit') != unit or fields.get('frequency') != ('monthly' if monthly else 'daily'):
                 raise ValueError('Unit/frequency mismatch')
+            if key in STORAGE and (fields.get('country') != ('Germany' if key.startswith('de_') else 'Netherlands')
+                                   or fields.get('lifecycle_stage') != 'actual'):
+                raise ValueError('National storage scope/state mismatch')
             raw['records'][key] = record
         except Exception as exc:
             raw['records'][key] = {'sid': sid, 'fields': {'unit': unit}, 'points': {}}
@@ -181,7 +214,11 @@ def summarize(raw):
         data[key] = values(record)
         sources[key] = {'sid': record['sid'], 'unit': record.get('verified_unit', f.get('unit', 'eur_MWh')),
                         'state': f.get('lifecycle_stage', 'unknown'), 'frequency': f.get('frequency', 'unknown')}
-        if record.get('verified_unit') and f.get('unit') != record['verified_unit']:
+        if key in SCOPES:
+            sources[key]['scope'] = SCOPES[key]
+        if key in QUANT or key in ('cta', 'cta_max', 'discretionary', 'crowdedness'):
+            sources[key].update(state='model_estimate', scope='TTF; see positioning reference contract')
+        if record.get('verified_unit') and key.startswith('p_') and f.get('unit') != record['verified_unit']:
             sources[key]['reported_unit'] = f.get('unit')
             sources[key]['unit_basis'] = 'ICE TFM specification 27996665: EUR/MWh'
         if f.get('forecast_start_date'):
@@ -200,6 +237,12 @@ def summarize(raw):
                 source['sid'] = prefix + ':' + source['sid'][len(path):]
                 break
     sources['sid_prefixes'] = prefixes
+    # One pair of verified SID templates replaces 32 repetitive source records.
+    for key in QUANT:
+        if key != 'active_contract':
+            sources.pop(key)
+    sources['cta_strategies'] = {'sid_templates': ['q:flipping_level\\{strategy}', 'q:flow_to_trade\\{strategy}'],
+        'state': 'model_estimate', 'scope': 'TTF active contract; strategies 1-16', 'frequency': 'daily'}
     lng_keys = ['lng_' + c for c in ('uk', 'nl', 'be', 'fr', 'de')]
     data['lng_nwe5'] = pd.concat([data.get(k, pd.Series(dtype=float)) for k in lng_keys], axis=1).sum(
         axis=1, min_count=5)
@@ -209,8 +252,9 @@ def summarize(raw):
     def daily(key, lag=2):
         series = data.get(key, pd.Series(dtype=float)).loc[:report].dropna()
         if series.empty:
-            quality['missing'].append(key + ': no observations in 40-day window')
-            return {'source': key, 'value': None, 'date': None, 'status': 'unavailable'}
+            quality['missing'].append(key + ': no observations in retrieved history')
+            return {'source': key, 'value': None, 'date': None, 'status': 'unavailable',
+                    'reason': 'no observations in retrieved history'}
         d, v = series.index[-1], series.iloc[-1]
         lag_days = (report - d).days
         if (report - d).days > lag:
@@ -218,7 +262,8 @@ def summarize(raw):
         # date_to_max is an access boundary, not a verified historical release schedule.
         item = {'source': key, 'value': number(v), 'date': str(d.date()), 'lag_days': lag_days,
                 'status': 'stale' if lag_days > lag else 'available_in_archive'}
-        if key in ('inventory', 'fill'):
+        item['change1'] = number(v - series.get(d - pd.DateOffset(days=1), float('nan')))
+        if key in ('inventory', 'fill') or key in STORAGE:
             return item
         dates = pd.date_range(d - pd.DateOffset(days=6), d)
         current = complete_mean(series, dates)
@@ -227,7 +272,33 @@ def summarize(raw):
             quality['missing'].append(key + ': incomplete seven-day comparison window')
         return {**item,
                 'mean7': number(current), 'mean7_dates': [str(dates[0].date()), str(d.date())],
+                'previous_mean7': number(previous),
+                'previous_mean7_dates': [str((d - pd.DateOffset(days=13)).date()),
+                                         str((d - pd.DateOffset(days=7)).date())],
                 'mean7_wow': number(current - previous)}
+
+    def flow(key):
+        item = daily(key)
+        anchor = pd.Timestamp(year=report.year, month=9, day=30)
+        if anchor > report:
+            anchor -= pd.DateOffset(years=1)
+        series = data.get(key, pd.Series(dtype=float)).loc[:report]
+        baseline = series.get(anchor, float('nan'))
+        baseline_mean = complete_mean(series, pd.date_range(anchor - pd.DateOffset(days=6), anchor))
+        item['end_september'] = {'date': str(anchor.date()), 'value': number(baseline),
+            'mean7': number(baseline_mean),
+            'mean7_dates': [str((anchor - pd.DateOffset(days=6)).date()), str(anchor.date())],
+            'change_since': None, 'mean7_change': None}
+        # Comparisons use unrounded retrieved values, never the rounded display value.
+        if item['date']:
+            latest = series.get(pd.Timestamp(item['date']), float('nan'))
+            current_mean = complete_mean(series, pd.date_range(pd.Timestamp(item['date']) - pd.DateOffset(days=6),
+                                                               pd.Timestamp(item['date'])))
+            item['end_september'].update(change_since=number(latest - baseline),
+                                         mean7_change=number(current_mean - baseline_mean))
+        if pd.isna(baseline) or pd.isna(baseline_mean):
+            item['end_september']['reason'] = 'exact September 30 observation or complete September 24-30 window missing'
+        return item
 
     # Observed settlement sessions, union across fixed delivery contracts. A gap in
     # one contract remains missing rather than shifting its comparison back a session.
@@ -248,6 +319,9 @@ def summarize(raw):
         s = data[key]
         v = s.get(trade, float('nan'))
         price_data[key[2:]] = {'source': key, 'value': number(v),
+                              'settlement_date': str(trade.date()) if pd.notna(v) else None,
+                              'previous_settlement': number(s.get(bases[0], float('nan'))) if bases[0] is not None else None,
+                              'previous_settlement_date': str(bases[0].date()) if bases[0] is not None else None,
                               'changes': [number(v - s.get(d, float('nan'))) if d is not None else None for d in bases]}
         if pd.isna(v) or any(x is None for x in price_data[key[2:]]['changes']):
             quality['missing'].append(key + ': settlement/comparison gap')
@@ -295,15 +369,39 @@ def summarize(raw):
         inv['change7_dates'] = [str((d - pd.DateOffset(days=7)).date()), inv['date']]
         inv['change_sign'] = 'positive inventory build; not measured injection'
     storage['model_comparison'] = {'value': None, 'status': 'blocked: geography and approved vintage unverified'}
+    storage['seasonal'] = {'value': None, 'reason': 'five-year Europe membership continuity unverified'}
+    storage['countries'] = {}
+    for country in ('de', 'nl'):
+        stock_key = country + '_inventory'
+        stock = daily(stock_key)
+        fill = daily(country + '_fill')
+        seasonal = {'mean': None, 'min': None, 'max': None, 'difference': None,
+                    'method': 'same series and calendar month/day in five preceding years; current archive vintage',
+                    'dates': [], 'reason': 'latest inventory or five complete matching dates unavailable'}
+        if stock['date']:
+            d = pd.Timestamp(stock['date'])
+            # Never silently map leap day to February 28.
+            dates = [pd.Timestamp(year=y, month=d.month, day=d.day) for y in range(d.year - 5, d.year)
+                     if d.month != 2 or d.day != 29 or pd.Timestamp(year=y, month=12, day=31).is_leap_year]
+            history = data[stock_key].reindex(dates)
+            seasonal['dates'] = [str(x.date()) for x in dates]
+            if len(dates) == 5 and history.notna().all():
+                seasonal.update(mean=number(history.mean()), min=number(history.min()), max=number(history.max()),
+                                difference=number(data[stock_key].get(d) - history.mean()))
+                seasonal.pop('reason')
+        stock['seasonal'] = seasonal
+        storage['countries'][country] = {'inventory': stock, 'fill': fill}
     positioning = {}
     for key in ('cta', 'discretionary', 'crowdedness', 'cta_max'):
         s = data.get(key, pd.Series(dtype=float)).loc[:report].dropna()
         item = {'source': key, 'value': None, 'observation_date': None, 'release_date': None,
+                'classification': 'model_estimate',
                 'definition': ('EA model maximum position in lots' if key == 'cta_max' else
                     'EA estimated position in lots' if key != 'crowdedness' else
                     'EA percentile rank; source unit pct, scale unverified')}
         if not s.empty:
             item.update(value=number(s.iloc[-1]), observation_date=str(s.index[-1].date()))
+            item['change1'] = number(s.iloc[-1] - s.get(s.index[-1] - pd.DateOffset(days=1), float('nan')))
             item['change_previous'] = number(s.iloc[-1] - s.iloc[-2]) if len(s) > 1 else None
             item['previous_date'] = str(s.index[-2].date()) if len(s) > 1 else None
             if (report - s.index[-1]).days > 4:
@@ -322,6 +420,42 @@ def summarize(raw):
         d = pd.Timestamp(cta['observation_date'])
         positioning['cta_fraction_of_max'] = {'sources': ['cta', 'cta_max'], 'unit': 'fraction',
             'date': cta['observation_date'], 'value': number(data['cta'].get(d) / data['cta_max'].get(d))}
+    quant_date = cta['observation_date']
+    quant_run = records['cta']['fields'].get('api_obj', {}).get('snap_job_uuid')
+
+    def matched_quant(key):
+        record = records[key]
+        if not quant_date or not quant_run or record['fields'].get('api_obj', {}).get('snap_job_uuid') != quant_run:
+            return None
+        return number(data[key].get(pd.Timestamp(quant_date), float('nan')))
+
+    active = matched_quant('active_contract')
+    contract = None
+    if active is not None and active == int(active):
+        text = str(int(active))
+        if len(text) == 6 and 1 <= int(text[4:]) <= 12 and 2000 <= int(text[:4]) <= 2100:
+            contract = text[:4] + '-' + text[4:]
+    positioning['reference_contract'] = {'source': 'active_contract', 'value': contract,
+        'raw_value': active, 'encoding': 'YYYYMM', 'calculation_date': quant_date,
+        'reason': None if contract else 'matching model run/date and valid YYYYMM contract unavailable'}
+    positioning['calculation_date'] = quant_date
+    positioning['calculation_time'] = None  # Observation date is not proof of model issuance time.
+    positioning['model_run'] = quant_run
+    positioning['cta_max']['volatility_adjustment'] = {'value': None, 'reason': 'maximum series does not document adjustment method'}
+    positioning['strategies'] = {'calculation_date': quant_date, 'classification': 'model_estimate',
+        'columns': ['strategy', 'flipping_price', 'flow_to_trade'], 'units': ['id', 'EUR/MWh', 'lots'],
+        'source': 'cta_strategies',
+        'rows': [[i, matched_quant(f'trigger_{i}'), matched_quant(f'flow_{i}')] for i in range(1, 17)],
+        'definition': 'strategy flipping level and same-date model flow; flow is not a verified conditional size at that price',
+        'buy_sell_scenarios': {'value': None, 'reason': 'direction and conditional flow at each threshold not documented'}}
+    if contract is None:
+        # Do not publish tradable prices/flows without a matched reference contract.
+        positioning['strategies']['rows'] = [[i, None, None] for i in range(1, 17)]
+        positioning['strategies']['reason'] = 'matched reference contract unavailable'
+    if any(row[1] is None or row[2] is None for row in positioning['strategies']['rows']):
+        quality['missing'].append('quant strategies: missing contract, point or matching model run/date')
+    positioning['dealer_gamma'] = {'value': None, 'sign': None, 'price_bands': None,
+        'reason': 'market gamma has conflicting units and no verified dealer-side sign, reference contract or price bands'}
 
     forecasts = {'approval': 'unverified; archive snapshots are not approved model vintages',
                  'revisions': None, 'months': [], 'snapshot': {}}
@@ -372,6 +506,7 @@ def summarize(raw):
     weather['germany'] = {'source': 'hdd_de', 'mean7': number(complete_mean(de, horizon)),
                           'status': 'unverified_issue_time', 'geography': 'DE only; not NWE',
                           'usable_for_drafting': False}
+    weather['previous_run_change'] = {'value': None, 'reason': 'comparable forecast run identity and issue times unavailable'}
     if weather['germany']['mean7'] is None:
         weather['germany']['status'] = 'unavailable'
         quality['missing'].append('hdd_de: incomplete forecast horizon')
@@ -380,10 +515,18 @@ def summarize(raw):
     for item in spreads.values():
         item['contracts'] = [k[2:] for k in item['sources']]
         item['definition'] = 'first contract minus second; fixed deliveries across comparison sessions'
-    lng = daily('lng')
-    lng['nwe5'] = daily('lng_nwe5')
+    lng = flow('lng')
+    lng['nwe5'] = flow('lng_nwe5')
+    lng['countries'] = {c: flow('lng_' + c) for c in ('uk', 'be', 'nl', 'fr', 'de')}
+    lng['qatar_departures'] = {'value': None, 'reason': 'OilX route/product tracking exists; total departure coverage and event-date basis unverified'}
+    lng['hormuz'] = {'value': None, 'dark_transits': None, 'reason': 'inspected transit series cover oil tankers; no verified LNG or dark-transit series'}
+    norway = flow('norway')
+    norway['destinations'] = {'value': None, 'reason': 'inspected terminal feeds are intraday nominations/rates, not verified daily actual deliveries'}
+    norway['outages'] = {'value': None, 'reason': 'no verified current outage-event mapping in this workflow'}
     return {'meta': {'schema': 3, 'report_date': raw['report_date'], 'trade_date': raw['trade_date'],
                      'asof_utc': raw['asof_utc'] + 'Z', 'extracted_at': raw['extracted_at'],
+                     'source_vintage': 'new daily datasets share asof_utc; model run/date are separate from issuance time',
+                     'daily_volume_units': 'mcm per labelled day; seven-day means average daily volumes without rate conversion',
                      'publication_at': raw.get('publication_at'),
                      'publication_time_reconstruction': 'unverified; archive cutoff is not proof of original source release',
                      'suitable_for_unattended_drafting': False,
@@ -398,7 +541,7 @@ def summarize(raw):
                        'change_order': ['previous_session', 'five_sessions'], 'contracts': price_data,
                        'strips': strips, 'strip_method': 'delivery-day-weighted monthly settlements; not direct quoted quarter/season',
                        'spreads': spreads},
-            'physical': {'storage': storage, 'lng': lng, 'norway': daily('norway'), 'weather': weather},
+            'physical': {'storage': storage, 'lng': lng, 'norway': norway, 'weather': weather},
             'forecasts': forecasts, 'positioning': positioning, 'sources': sources, 'quality': quality}
 
 

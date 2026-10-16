@@ -169,6 +169,85 @@ class Calculations(unittest.TestCase):
         with self.assertRaises(ValueError):
             e.local_path(e.ROOT.parent / 'outside.json')
 
+    def test_flow_daily_weekly_and_september_windows(self):
+        raw = fixture()
+        raw['records']['norway']['points']['2026-09-30T00:00:00'] = 0
+        for d in pd.date_range('2026-09-24', '2026-09-29'):
+            raw['records']['norway']['points'][d.isoformat()] = 7
+        out = e.summarize(raw)['physical']['norway']
+        self.assertEqual((out['change1'], out['mean7'], out['previous_mean7']), (1, 10, 3))
+        self.assertEqual(out['previous_mean7_dates'], ['2026-10-01', '2026-10-07'])
+        self.assertEqual(out['end_september']['value'], 0)
+        self.assertEqual(out['end_september']['change_since'], 13)
+        self.assertEqual(out['end_september']['mean7'], 6)
+        self.assertEqual(out['end_september']['mean7_change'], 4)
+        del raw['records']['norway']['points']['2026-09-30T00:00:00']
+        out = e.summarize(raw)['physical']['norway']['end_september']
+        self.assertIsNone(out['change_since'])
+        self.assertIsNone(out['mean7'])
+        # A missing prior calendar day must not become a multi-day change.
+        del raw['records']['norway']['points']['2026-10-13T00:00:00']
+        self.assertIsNone(e.summarize(raw)['physical']['norway']['change1'])
+
+    def test_national_storage_five_exact_dates_and_leap_day(self):
+        raw = fixture()
+        points = {f'{y}-10-14T00:00:00': float(y - 2021) for y in range(2021, 2027)}
+        raw['records']['de_inventory']['points'] = points
+        seasonal = e.summarize(raw)['physical']['storage']['countries']['de']['inventory']['seasonal']
+        self.assertEqual((seasonal['mean'], seasonal['min'], seasonal['max'], seasonal['difference']), (2, 0, 4, 3))
+        del points['2022-10-14T00:00:00']
+        self.assertIsNone(e.summarize(raw)['physical']['storage']['countries']['de']['inventory']['seasonal']['mean'])
+        raw['report_date'] = raw['trade_date'] = '2028-02-29'
+        raw['records']['de_inventory']['points'] = {'2028-02-29T00:00:00': 10, '2024-02-29T00:00:00': 2}
+        seasonal = e.summarize(raw)['physical']['storage']['countries']['de']['inventory']['seasonal']
+        self.assertEqual(seasonal['dates'], ['2024-02-29'])
+        self.assertIsNone(seasonal['mean'])
+
+    def test_quant_alignment_and_missing_contract(self):
+        raw = fixture()
+        for key in ('cta', 'cta_max', *e.QUANT):
+            raw['records'][key]['fields']['api_obj'] = {'snap_job_uuid': 'same'}
+        raw['records']['active_contract']['points'] = {'2026-10-13T00:00:00': 202611}
+        raw['records']['trigger_1']['points'] = {'2026-10-13T00:00:00': 82, '2026-10-14T00:00:00': 90}
+        raw['records']['flow_1']['points'] = {'2026-10-13T00:00:00': 0, '2026-10-14T00:00:00': 100}
+        out = e.summarize(raw)['positioning']
+        self.assertEqual(out['reference_contract']['value'], '2026-11')
+        self.assertEqual(out['strategies']['rows'][0], [1, 82, 0])
+        self.assertIsNone(out['cta']['change1'])  # Friday to Tuesday is not d/d.
+        self.assertEqual(out['cta']['change_previous'], 5)
+        self.assertIsNone(out['dealer_gamma']['value'])
+        raw['records']['flow_1']['fields']['api_obj']['snap_job_uuid'] = 'different'
+        self.assertEqual(e.summarize(raw)['positioning']['strategies']['rows'][0], [1, 82, None])
+        raw['records']['active_contract']['points']['2026-10-13T00:00:00'] = 202613
+        out = e.summarize(raw)['positioning']
+        self.assertIsNone(out['reference_contract']['value'])
+        self.assertEqual(out['strategies']['rows'][0], [1, None, None])
+
+    def test_explicit_previous_settlement_keeps_contract(self):
+        out = e.summarize(fixture())['prices']['contracts']['2026-11']
+        self.assertEqual(out['previous_settlement'], 8)
+        self.assertEqual(out['previous_settlement_date'], '2026-10-13')
+        self.assertEqual(out['settlement_date'], '2026-10-14')
+        raw = fixture()
+        del raw['records']['p_2026-11']['points']['2026-10-14T00:00:00']
+        out = e.summarize(raw)['prices']['contracts']['2026-11']
+        self.assertIsNone(out['settlement_date'])
+        self.assertIsNone(out['value'])
+        self.assertEqual(out['previous_settlement'], 8)
+
+    def test_collection_windows_and_national_scope_validation(self):
+        queries = {}
+        def read(query, **kwargs):
+            sid = query.split('"')[1]
+            queries[sid] = kwargs
+            return {'fields': {'unit': 'mcm', 'frequency': 'daily', 'country': 'Belgium',
+                               'lifecycle_stage': 'actual'}, 'points': pd.Series(dtype=float)}
+        raw = e.collect(SimpleNamespace(get_series=read), e.date(2027, 3, 1), e.date(2027, 3, 1),
+                        '2027-03-01T12:00:00')
+        self.assertEqual(queries[e.DAILY['lng'][0]]['df'], '2026-09-24')
+        self.assertEqual(queries[e.DAILY['de_inventory'][0]]['df'], '2022-01-20')
+        self.assertIn('de_inventory', raw['errors'])
+
 
 if __name__ == '__main__':
     unittest.main()

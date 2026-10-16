@@ -1,5 +1,85 @@
 # Minimal EOD extractor
 
+## 16 October 2026: EA Live data extension (additive schema 3)
+
+Implemented in `extract_eod.py`; the Basis extractor, README and launcher are
+unchanged. Existing JSON keys and the ICE settlement policy are retained.
+New daily data share `meta.asof_utc`. Observation/model dates are distinct from
+archive extraction and unverified publication times. No credentials are stored
+in outputs. Raw series, metadata and precision remain in the adjacent snapshot.
+
+Already sufficient: Europe LNG sendout, UK/BE/NL/FR/DE sendout, Norwegian pipeline
+imports, Europe inventory, German HDD forecasts, CTA estimate/maximum, and ICE
+fixed-month settlements and spreads. Today's existing Europe LNG series is
+current; no replacement aggregate, energy-to-volume conversion or extra feed
+is needed. The existing NWE5 sum remains a separate geography.
+
+Confirmed additions:
+
+| JSON location | Source / calculation |
+| --- | --- |
+| `physical.lng` and `physical.norway` | Existing `EU_dashboard\LNG_sendout_actual` and `norwegian_imports_actual`: exact-calendar `change1`, complete current/previous seven-day means with dates, and latest minus exact September 30 / mean minus September 24-30 mean. National LNG fields expose the already fetched `xx_lng_sendout_actual` records; no duplicate calls. |
+| `physical.storage.countries.de/nl` | `teams\natural_gas\EUR\DE_storage_underground_stock_level_mcm` and `NL_storage_underground_stock_level_mcm`, daily actual mcm, GIE/MND/EA. Reuse each retrieval for latest inventory, d/d and five prior same-calendar-date national comparisons (mean/min/max and difference). Require all five dates; never interpolate leap day or substitute neighbouring days. |
+| `positioning` | Existing `speculative_length\cta` and `maximum_cta_position\0`: exact-calendar d/d alongside the existing previous-observation change. Explicitly model estimates even though source lifecycle metadata says actual. |
+| `positioning.strategies` | `teams\ea_qa\paper_balance\ttf\flipping_level\1` through `16` (EUR/MWh) and `flow_to_trade\1` through `16` (lots). Compact rows share column labels, units and SID templates in `sources.cta_strategies`; full metadata stays in the snapshot. Only publish points on the CTA observation date with the same nonempty `snap_job_uuid` and a matched reference contract. No nearest-date or other-run substitution. |
+| `positioning.reference_contract` | Same QA prefix + `active_contract`; source description explicitly identifies the CTA active futures contract. Numeric YYYYMM values (live 202611) are validated and exposed as 2026-11 with the original code. Model date is the source observation label; calculation/issuance time remains unknown. |
+| `prices.contracts` | Existing verified ICE TFM settlement records: explicit preceding settlement and date, requested settlement date (null if absent), and existing `changes[0]` d/d for the same delivery month. No last-traded fallback. |
+
+Flow units remain **mcm per labelled daily period**, not an inferred instantaneous
+mcm/d rate. Means average daily volumes. End-September means compare like windows;
+positive `change_since` is latest actual minus September 30. Fetch history back
+to the latest completed September and, for the two national inventory series,
+five years plus the existing 40-day lag allowance. These add no comparison calls.
+The source-defined Norwegian aggregate must not be called continental-Europe-only:
+UK destinations may be included; the exact destination membership is unverified.
+National storage comparisons use a consistent country/series/unit, not a fixed
+facility cohort or a claim of unchanged capacity.
+
+Unavailable / intentionally not inferred:
+
+- Europe, German and Dutch `*_storage_underground_percentage_full` mappings are
+  verified daily pct actual series but return no recent observations. Keep null;
+  do not divide inventories by a capacity feed of unverified matching coverage.
+  Five-year Europe comparisons remain blocked by membership continuity.
+- OilX Qatar LNG bilateral/product and cargo-tracking series exist, but aggregate
+  departure coverage, overlapping routes/products and event-date definitions are
+  unverified. Monthly Refinitiv routes are not daily departures. No partial route
+  sum is presented as total Qatari loadings. Inspected Hormuz transit series
+  describe **oil tankers**, and no LNG dark-transit mapping was established.
+  Optional Asian receipt aggregation was not added without verified coverage.
+- Gassco terminal catalogue entries are intraday nominations or rates. They are
+  not summed into daily destination actuals; no current outage-event mapping
+  has been verified in this workflow.
+- Germany HDD is retained as a seven-day forecast, but comparable run IDs and
+  issue times are missing; previous-run changes stay null. The stale NWE feed
+  remains quarantined.
+- Strategy flipping prices and same-date flow-to-trade are structured model
+  outputs, **not verified buy/sell scenarios or conditional volumes at those
+  levels**. Buy/sell direction and conditional sizes remain explicitly missing.
+  The maximum-position feed does not document volatility adjustment; no such
+  method is claimed or reconstructed.
+- `teams\ea_qa\quant_options\ttf_total_market_gamma_calls/puts` and front-month
+  equivalents describe market gamma, not signed dealer exposure. `lots_usd`
+  conflicts with EUR/MWh descriptions, and contract/price bands are unverified.
+  Dealer exposure, sign and bands remain null.
+
+Discovery evidence (ignored local scratch): `.agent/live-extension-catalogue.json`,
+`.agent/live-extension-source-evidence.json`, `.agent/live-extension-storage-quant.json`.
+These are retained Shooju metadata/points, not proof of release clocks or complete
+tracking coverage. No scraping or manual input system was introduced.
+
+Validation: all 16 offline tests passed. Live extraction at
+`2026-10-16T21:11:20Z` had zero retrieval/metadata errors. The final compact
+output is `.agent/eod-ea-live-2026-10-16.json` (22,718 bytes), replayed from
+`.agent/eod-live-extension-2026-10-16.snapshot.json`. Calculation checks,
+source-reference checks, deterministic replay and compatibility with the older
+16 October snapshot passed. Today's ICE settlements remain missing at this
+cutoff; the preceding 15 October November settlement is 86.432 EUR/MWh.
+Fill percentages, discretionary positioning staleness and the other source
+limits above remain explicit. Basis script/README/launcher SHA-256 hashes
+match their pre-task values. Implementation branch: `feature/eod-live-market-data`.
+Unrelated staged Basis files are outside this milestone; no push is authorised.
+
 ## Latest agreed policy: Thursday cutoffs (schema 3)
 
 Live prices now use verified fixed-delivery ICE TFM `settle_price` series under
