@@ -1,5 +1,63 @@
 # Minimal EOD extractor
 
+## 18 October 2026: verified dashboard mappings
+
+Read-only inspection of `gas_python_dash` identified sources now added directly
+to this extractor. No dashboard modules are imported, no dependencies were
+added, and no dashboard or Basis files were changed. Existing EA storage fields
+remain intact; AGSI results are explicitly separate.
+
+- `physical.storage.countries.de/nl.agsi_fill`: one country-filtered AGSI query
+  each, retrieving `gasInStorage` and `workingGasVolume` in native TWh under
+  `GIE\AGSI\Storage\ByFacility\*`. Percentage is the ratio of summed stocks to
+  summed capacities for the same active reporting facilities on the same date.
+  The dashboard's 100-day activity criterion is applied relative to the report
+  date, historical/decommissioned names are excluded, and its duplicate German
+  Nuttermoor H-1 registration is dropped. Conflicting duplicate observations,
+  missing capacities or incomplete inventories cannot become partial totals.
+  Inventories are never forward-filled; capacity may carry for at most 100 days.
+  Latest complete-cohort date and facility count are exposed. This is a reporting
+  cohort, not a claim of fixed historical capacity or identity with EA totals.
+- `physical.norway.destinations`: France = `gassco\Dunkerque`, Belgium =
+  `gassco\Zeebrugge`, Netherlands = the GTS Emden EPT1 ENTSOG entry, and Germany =
+  `gassco\Emden` + `gassco\Dornum` minus that Dutch entry, strictly on aligned
+  dates. ENTSOG SID:
+  `ENTSOG\transport_point\NL-TSO-0001\Emden (EPT1) (GTS)\entry\Physical Flow`.
+  Gassco's source unit tag is mcm, but the dashboard's verified convention is
+  an intraday **rate**: average available UTC observations into daily mcm/d.
+  Preserve original observations in the snapshot. ENTSOG kWh/d uses the
+  dashboard's explicit fixed conversion `0.095 / 1e6` to mcm/d. These rates have
+  daily and complete weekly comparisons, and are never summed with the separate
+  existing Norwegian aggregate's daily mcm quantities. Sample-mean completeness
+  is unverified; this does not integrate a complete physical gas-day volume.
+- `physical.norway.outages`: one bulk read of
+  `teams\natural_gas\EUR\daily_NO\NO_maintenance_*`, validating daily forecast
+  mcm/d metadata. Compact rows cover the dashboard's 3 plants, 20 fields and
+  8 terminals: report-day value and maximum over the next seven complete daily
+  forecast points. They are **EA maintenance forecasts**, not realised losses
+  or primary outage announcements. Categories overlap and must not be summed.
+  Missing points stay null; actual forecast zero remains zero. Shooju can append
+  `@asof:` to returned series IDs; matching strips that query suffix.
+
+Full EU+UK fill remains unavailable: it needs the dashboard's broader facility
+splicing and UK National Grid stock/capacity treatment. National fills must not
+be used as substitutes. Spire provides another country HDD feed but no verified
+previous-run identity; it adds no confirmed comparison beyond the existing
+weather section, so no redundant weather series was added. Qatar/Hormuz,
+dark-transit and signed dealer-gamma gaps remain unchanged.
+
+Validation: 20 offline tests pass, including rate averaging, full-cohort fill,
+capacity age, duplicate conflicts, date alignment, archive-ID handling and
+maintenance zero/missing windows. Live report date 18 October, explicitly using
+16 October as the settlement session, had no retrieval/metadata errors. Saved
+raw evidence: `.agent/eod-dashboard-additions-2026-10-18.snapshot.json`; final
+deterministic replay: `.agent/eod-dashboard-verified-2026-10-18.json`. All 31
+maintenance rows have report-day and complete next-week values. AGSI fills are
+60.4037% for 45 German facilities and 64.3234% for 6 Dutch facilities, both dated
+16 October. Basis script, README and launcher hashes are unchanged. Continue on
+`feature/eod-live-market-data`; unrelated staged files remain outside this task,
+and no remote publication is authorised.
+
 ## 16 October 2026: EA Live data extension (additive schema 3)
 
 Implemented in `extract_eod.py`; the Basis extractor, README and launcher are

@@ -17,6 +17,15 @@ EUR = 'teams\\natural_gas\\EUR\\'
 DASH = 'teams\\natural_gas\\EU_dashboard\\'
 QA = 'teams\\ea_qa\\paper_balance\\ttf\\'
 PRICE_PREFIX = r'ice\eodfut\159\Futures\TFM'
+MAINT_PREFIX = EUR + r'daily_NO\NO_maintenance_'
+TERMINALS = {name: ('gassco\\' + name, 'mcm') for name in ('Dunkerque', 'Zeebrugge', 'Emden', 'Dornum')}
+TERMINALS['nl_entry'] = (r'ENTSOG\transport_point\NL-TSO-0001\Emden (EPT1) (GTS)\entry\Physical Flow', 'kWh_d')
+MAINT_ASSETS = {
+    'plant': ('Kollsnes', 'Karsto', 'Nyhamna'),
+    'field': ('Troll', 'Visund', 'Kvitebjorn', 'Asgard', 'Kristin', 'Norne', 'Njord', 'Draugen',
+              'Heimdal', 'Skarv', 'Gullfaks', 'Heidrun', 'Ormen_Lange', 'Aasta_Hansteen', 'Dvalin',
+              'Oseberg', 'Ekofisk', 'Martin_Linge', 'Gina_Krog', 'Sleipner'),
+    'terminal': ('Nybro', 'Zeebrugge', 'St_Fergus', 'SEGAL', 'Emden', 'Easington', 'Dunkerque', 'Dornum')}
 # Exact catalogue/workbook mappings. No metadata-free aliases or fallback providers.
 DAILY = {
     'inventory': (EUR + 'EA_Europe_storage_underground_stock_level_mcm', 'mcm'),
@@ -71,17 +80,148 @@ def local_path(value):
     return path
 
 
-def fetch(conn, sid, cutoff, start, end):
+def fetch(conn, sid, cutoff, start, end, intraday=False):
     result = conn.get_series(f'sid="{sid}"@asof:{cutoff}', fields=['*', 'meta.updated_at'],
                              df=str(start), dt=str(end), max_points=-1, serializer=shooju.pd_series)
     points = result.get('points', pd.Series(dtype=float))
     points = points.sort_index()
+    original = None
+    if intraday and not points.empty:
+        if points.index.has_duplicates:
+            raise ValueError('Duplicate intraday timestamps')
+        original = {d.isoformat(): float(v) if pd.notna(v) and math.isfinite(float(v)) else None
+                    for d, v in points.items()}
+        if points.index.tz is not None:
+            points.index = points.index.tz_convert('UTC').tz_localize(None)
+        points = points.resample('D').mean()
     if points.index.has_duplicates or (not points.empty and
             (points.index.tz is not None or not (points.index == points.index.normalize()).all())):
         raise ValueError('Expected unique, date-labelled observations')
-    return {'sid': sid, 'fields': result.get('fields', {}),
+    record = {'sid': sid, 'fields': result.get('fields', {}),
             'points': {d.isoformat(): float(v) if pd.notna(v) and math.isfinite(float(v)) else None
                        for d, v in points.items()}}
+    if original is not None:
+        record.update(intraday_points=original, sampling='arithmetic daily mean of available UTC intraday rate observations')
+    return record
+
+
+def collect_dashboard(conn, report, cutoff):
+    """Read mapped dashboard feeds without importing or executing that repository."""
+    result = {'rates': {}, 'storage': {}, 'maintenance': {}, 'errors': {}}
+    for key, (sid, unit) in TERMINALS.items():
+        try:
+            r = fetch(conn, sid, cutoff, report - pd.DateOffset(days=40), report + pd.DateOffset(days=1),
+                      intraday=key != 'nl_entry')
+            f = r['fields']
+            if f.get('unit') != unit or f.get('frequency') != ('daily' if key == 'nl_entry' else 'intraday'):
+                raise ValueError('Terminal unit/frequency mismatch')
+            if key != 'nl_entry' and f.get('lifecycle_stage') != 'actual':
+                raise ValueError('Terminal actual-state mismatch')
+            if key == 'nl_entry' and (f.get('source_obj', {}).get('indicator') != 'Physical Flow'
+                                      or f['source_obj'].get('directionkey') != 'entry'):
+                raise ValueError('ENTSOG entry identity mismatch')
+            result['rates'][key] = r
+        except Exception as exc:
+            result['errors']['terminal_' + key] = type(exc).__name__
+    for cc, country in (('de', 'Germany'), ('nl', 'Netherlands')):
+        try:
+            query = (r'sid:GIE\AGSI\Storage\ByFacility\* source_obj.country_name="' + country + '" '
+                     '(source_obj.attribute="gasInStorage" OR source_obj.attribute="workingGasVolume")@asof:' + cutoff)
+            rows = list(conn.scroll(query, fields=['*'], df=str((report - pd.DateOffset(days=140)).date()),
+                                    dt=str(report.date()), max_points=-1, max_series=1000, serializer=shooju.pd_series))
+            if len(rows) == 1000:
+                raise ValueError('Storage query reached series limit')
+            records = []
+            for row in rows:
+                f = row['fields']
+                if f.get('unit') != 'TWh' or f.get('frequency') != 'daily' or f.get('source_obj', {}).get('country_name') != country:
+                    raise ValueError('AGSI unit/frequency/country mismatch')
+                if f['source_obj'].get('attribute') not in ('gasInStorage', 'workingGasVolume') or not f['source_obj'].get('facility_name'):
+                    raise ValueError('AGSI facility/metric identity missing')
+                points = row.get('points', pd.Series(dtype=float)).sort_index()
+                if points.index.has_duplicates or (not points.empty and
+                        (points.index.tz is not None or not (points.index == points.index.normalize()).all())):
+                    raise ValueError('Invalid AGSI observation dates')
+                records.append({'sid': row['series_id'], 'fields': f, 'points': {
+                    d.isoformat(): float(v) if pd.notna(v) and math.isfinite(float(v)) else None for d, v in points.items()}})
+            result['storage'][cc] = records
+        except Exception as exc:
+            result['errors']['agsi_' + cc] = type(exc).__name__
+    try:
+        rows = list(conn.scroll('sid:' + MAINT_PREFIX + '*@asof:' + cutoff, fields=['*'],
+                               df=str((report - pd.DateOffset(days=7)).date()),
+                               dt=str((report + pd.DateOffset(days=7)).date()),
+                               max_points=-1, max_series=200, serializer=shooju.pd_series))
+        if len(rows) == 200:
+            raise ValueError('Maintenance query reached series limit')
+        for row in rows:
+            sid = row['series_id'].split('@asof:', 1)[0]
+            if not sid.lower().startswith(MAINT_PREFIX.lower()):
+                raise ValueError('Unexpected maintenance identity')
+            f = row['fields']
+            if f.get('unit') != 'mcm_d' or f.get('frequency') != 'daily' or f.get('lifecycle_stage') != 'forecast':
+                raise ValueError('Maintenance unit/frequency/state mismatch')
+            points = row.get('points', pd.Series(dtype=float))
+            if points.index.has_duplicates or (not points.empty and
+                    (points.index.tz is not None or not (points.index == points.index.normalize()).all())):
+                raise ValueError('Invalid maintenance observation dates')
+            result['maintenance'][sid.lower()] = {'sid': sid, 'fields': f, 'points': {
+                d.isoformat(): float(v) if pd.notna(v) and math.isfinite(float(v)) else None for d, v in points.items()}}
+    except Exception as exc:
+        result['maintenance'] = {}
+        result['errors']['maintenance'] = type(exc).__name__
+    return result
+
+
+def agsi_fill(records, report):
+    """Matched active-facility ratio in native TWh; no EA-volume substitution."""
+    unavailable = {'value': None, 'date': None, 'reason': 'complete matched active-facility inventory/capacity unavailable'}
+    pairs = {}
+    for r in records:
+        f = r['fields'].get('source_obj', {})
+        name = f.get('facility_name', '')
+        if (any(word in name.lower() for word in ('historical', 'decommissioned', 'prior to'))
+                or (f.get('country_name') == 'Germany' and name == 'UGS N\u00fcttermoor H-1')):
+            continue
+        metric = f.get('attribute')
+        if not name or metric not in ('gasInStorage', 'workingGasVolume'):
+            continue
+        s = values(r).loc[:report]
+        previous = pairs.setdefault(name, {}).get(metric)
+        if previous is not None:
+            overlap = pd.concat([previous, s], axis=1).dropna()
+            if not overlap.empty and ((overlap.iloc[:, 0] - overlap.iloc[:, 1]).abs() > 1e-9).any():
+                return {**unavailable, 'reason': 'conflicting duplicate facility observations'}
+            s = previous.combine_first(s)
+        pairs[name][metric] = s
+    active = {name: pair for name, pair in pairs.items() if 'gasInStorage' in pair
+              and pair['gasInStorage'].loc[report - pd.DateOffset(days=100):report].notna().any()}
+    if not active or any('workingGasVolume' not in pair for pair in active.values()):
+        return unavailable
+    stocks = pd.concat({name: pair['gasInStorage'] for name, pair in active.items()}, axis=1)
+    days = pd.date_range(report - pd.DateOffset(days=40), report)
+    stocks = stocks.reindex(days)
+    capacities = {}
+    for name, pair in active.items():
+        s = pair['workingGasVolume'].dropna()
+        if s.empty:
+            return unavailable
+        # Carry capacity for at most 100 days; inventories are never forward-filled.
+        capacities[name] = s.reindex(s.index.union(days)).sort_index().ffill(limit=100).reindex(days)
+        last_dates = pd.Series(s.index, index=s.index).reindex(s.index.union(days)).sort_index().ffill().reindex(days)
+        oldest = pd.Series([d - pd.DateOffset(days=100) for d in days], index=days)
+        capacities[name] = capacities[name].where(last_dates >= oldest)
+    caps = pd.DataFrame(capacities)
+    valid = stocks.notna().all(axis=1) & caps.notna().all(axis=1) & (caps > 0).all(axis=1) & (stocks >= 0).all(axis=1)
+    if not valid.any():
+        return unavailable
+    d = valid[valid].index[-1]
+    stock, capacity = stocks.loc[d].sum(), caps.loc[d].sum()
+    return {'value': number(stock / capacity * 100), 'unit': 'pct', 'date': str(d.date()),
+            'inventory_twh': number(stock), 'capacity_twh': number(capacity), 'facility_count': len(active),
+            'status': 'stale' if (report - d).days > 2 else 'available',
+            'method': 'matched active AGSI facilities; stock/capacity * 100; capacity carried at most 100 days',
+            'scope': 'AGSI reporting cohort; separate from EA inventory geography'}
 
 
 def values(record):
@@ -182,6 +322,7 @@ def collect(conn, report, trade, cutoff):
         except Exception as exc:
             raw['records'][key] = {'sid': sid, 'fields': {'unit': unit}, 'points': {}}
             raw['errors'][key] = type(exc).__name__
+    raw['dashboard'] = collect_dashboard(conn, pd.Timestamp(report), cutoff)
     return raw
 
 
@@ -248,6 +389,30 @@ def summarize(raw):
         axis=1, min_count=5)
     sources['lng_nwe5'] = {'components': lng_keys, 'unit': 'mcm', 'state': 'actual',
                            'geography': 'UK,NL,BE,FR,DE; strict same-day sum'}
+    dashboard = raw.get('dashboard', {})
+    for key, (sid, unit) in TERMINALS.items():
+        record = dashboard.get('rates', {}).get(key, {'points': {}})
+        name = 'terminal_' + key
+        factor = 0.095 / 1e6 if key == 'nl_entry' else 1
+        data[name] = values(record).loc[:report] * factor
+        sources[name] = {'sid': sid, 'unit': 'mcm/d', 'reported_unit': unit, 'state': 'actual',
+            'method': 'kWh/d * 0.095/1e6; dashboard fixed conversion' if key == 'nl_entry' else
+                      'daily mean of available UTC intraday rate observations; dashboard rate convention'}
+    for cc, components in {'fr': ['Dunkerque'], 'be': ['Zeebrugge'], 'nl': ['nl_entry'],
+                            'de': ['Emden', 'Dornum', 'nl_entry']}.items():
+        keys = ['terminal_' + k for k in components]
+        data['norway_' + cc] = data[keys[0]] if len(keys) == 1 else data[keys[0]] + data[keys[1]] - data[keys[2]]
+        sources['norway_' + cc] = {'components': keys, 'unit': 'mcm/d', 'state': 'derived_actual',
+            'scope': cc.upper() + ('; Emden + Dornum minus NL Emden entry, on aligned dates' if cc == 'de' else ''),
+            'definition': 'receiving terminal/TSO flow; not a sum with the existing Norwegian aggregate'}
+    for cc, country in (('de', 'Germany'), ('nl', 'Netherlands')):
+        sources['agsi_' + cc] = {'sid_pattern': r'GIE\AGSI\Storage\ByFacility\*',
+            'metrics': ['gasInStorage', 'workingGasVolume'], 'unit': 'TWh; derived fill pct',
+            'state': 'derived_actual', 'scope': country + ' active reporting facilities'}
+    sources['norway_maintenance'] = {'sid_template': MAINT_PREFIX + '{asset}', 'unit': 'mcm/d',
+        'state': 'forecast', 'scope': 'Norwegian assets; plant/field/terminal views overlap; do not sum categories'}
+    for key, error in dashboard.get('errors', {}).items():
+        quality['missing'].append('dashboard ' + key + ': ' + error)
 
     def daily(key, lag=2):
         series = data.get(key, pd.Series(dtype=float)).loc[:report].dropna()
@@ -391,6 +556,15 @@ def summarize(raw):
                 seasonal.pop('reason')
         stock['seasonal'] = seasonal
         storage['countries'][country] = {'inventory': stock, 'fill': fill}
+        matched_fill = agsi_fill(dashboard.get('storage', {}).get(country, []), report)
+        matched_fill['source'] = 'agsi_' + country
+        storage['countries'][country]['agsi_fill'] = matched_fill
+        if matched_fill.get('value') is None:
+            quality['missing'].append('agsi_' + country + ': ' + matched_fill['reason'])
+        elif matched_fill['status'] == 'stale':
+            quality['stale'].append('agsi_' + country + ': observation ' + matched_fill['date'])
+    storage['matched_europe_fill'] = {'value': None,
+        'reason': 'EU+UK requires facility-history reconciliation and UK stock/capacity mapping; national AGSI fills are separate'}
     positioning = {}
     for key in ('cta', 'discretionary', 'crowdedness', 'cta_max'):
         s = data.get(key, pd.Series(dtype=float)).loc[:report].dropna()
@@ -521,8 +695,24 @@ def summarize(raw):
     lng['qatar_departures'] = {'value': None, 'reason': 'OilX route/product tracking exists; total departure coverage and event-date basis unverified'}
     lng['hormuz'] = {'value': None, 'dark_transits': None, 'reason': 'inspected transit series cover oil tankers; no verified LNG or dark-transit series'}
     norway = flow('norway')
-    norway['destinations'] = {'value': None, 'reason': 'inspected terminal feeds are intraday nominations/rates, not verified daily actual deliveries'}
-    norway['outages'] = {'value': None, 'reason': 'no verified current outage-event mapping in this workflow'}
+    norway['destinations'] = {cc: daily('norway_' + cc) for cc in ('fr', 'be', 'de', 'nl')}
+    maintenance = {r.get('sid', key).split('@asof:', 1)[0].lower(): r
+                   for key, r in dashboard.get('maintenance', {}).items()}
+    maintenance_rows = []
+    for kind, assets in MAINT_ASSETS.items():
+        for asset in assets:
+            r = maintenance.get((MAINT_PREFIX + asset).lower(), {'points': {}})
+            s = values(r)
+            horizon = s.reindex(pd.date_range(report + pd.DateOffset(days=1), periods=7))
+            maintenance_rows.append([kind, asset, number(s.get(report, float('nan'))),
+                                     number(horizon.max()) if horizon.notna().all() else None])
+    norway['outages'] = {'source': 'norway_maintenance', 'classification': 'maintenance_forecast',
+        'date': str(report.date()), 'next7_dates': [str((report + pd.DateOffset(days=1)).date()),
+                                                  str((report + pd.DateOffset(days=7)).date())],
+        'columns': ['category', 'asset', 'report_day', 'next7_max'], 'unit': 'mcm/d', 'rows': maintenance_rows,
+        'definition': 'EA maintenance forecast; not realised lost production or event announcements; categories overlap'}
+    if any(row[2] is None or row[3] is None for row in maintenance_rows):
+        quality['missing'].append('Norway maintenance: incomplete report-day or seven-day asset forecasts')
     return {'meta': {'schema': 3, 'report_date': raw['report_date'], 'trade_date': raw['trade_date'],
                      'asof_utc': raw['asof_utc'] + 'Z', 'extracted_at': raw['extracted_at'],
                      'source_vintage': 'new daily datasets share asof_utc; model run/date are separate from issuance time',

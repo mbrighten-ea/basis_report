@@ -248,6 +248,74 @@ class Calculations(unittest.TestCase):
         self.assertEqual(queries[e.DAILY['de_inventory'][0]]['df'], '2022-01-20')
         self.assertIn('de_inventory', raw['errors'])
 
+    def test_intraday_rates_average_and_retain_original_points(self):
+        points = pd.Series([10., 30., 0.], index=pd.to_datetime(
+            ['2026-10-13T01:00:00Z', '2026-10-13T19:00:00Z', '2026-10-14T01:00:00Z']))
+        conn = SimpleNamespace(get_series=lambda *a, **k: {'fields': {}, 'points': points})
+        r = e.fetch(conn, 'gassco\\Dunkerque', '2026-10-14T23:00:00', '2026-10-13', '2026-10-15', intraday=True)
+        self.assertEqual(e.values(r).tolist(), [20, 0])
+        self.assertEqual(len(r['intraday_points']), 3)
+        with self.assertRaises(ValueError):
+            e.fetch(conn, 'daily', 'cutoff', 'start', 'end')
+
+    def test_agsi_fill_requires_matched_facilities_and_capacity(self):
+        def record(name, metric, points):
+            return {'sid': name + metric, 'fields': {'source_obj': {
+                'facility_name': name, 'country_name': 'Germany', 'attribute': metric}}, 'points': points}
+        day = '2026-10-14T00:00:00'
+        records = [record('A', 'gasInStorage', {day: 1}), record('A', 'workingGasVolume', {day: 2}),
+                   record('B', 'gasInStorage', {day: 0}), record('B', 'workingGasVolume', {day: 8})]
+        out = e.agsi_fill(records, pd.Timestamp('2026-10-14'))
+        self.assertEqual(out['value'], 10)  # Ratio of sums, not mean facility fill.
+        self.assertEqual(out['facility_count'], 2)
+        self.assertIsNone(e.agsi_fill(records[:-1], pd.Timestamp('2026-10-14'))['value'])
+        records[-1]['points'] = {'2026-01-01T00:00:00': 8}
+        self.assertIsNone(e.agsi_fill(records, pd.Timestamp('2026-10-14'))['value'])
+        # No inventory forward-fill or partial sum when one site skips a day.
+        records[-1]['points'] = {day: 8}
+        records[0]['points']['2026-10-15T00:00:00'] = 1.2
+        self.assertEqual(e.agsi_fill(records, pd.Timestamp('2026-10-15'))['date'], '2026-10-14')
+        records.append(record('A', 'gasInStorage', {day: 3}))
+        self.assertIsNone(e.agsi_fill(records, pd.Timestamp('2026-10-15'))['value'])
+
+    def test_dashboard_netting_aligns_dates_and_maintenance_windows(self):
+        raw = fixture()
+        def rate(points):
+            return {'points': points}
+        day = '2026-10-14T00:00:00'
+        raw['dashboard'] = {'rates': {
+            'Emden': rate({day: 100, '2026-10-13T00:00:00': 99}),
+            'Dornum': rate({day: 50}),
+            'nl_entry': rate({'2026-10-13T00:00:00': 1e6})}, 'maintenance': {}}
+        key = (e.MAINT_PREFIX + 'Troll').lower()
+        raw['dashboard']['maintenance'][key] = {'points': {
+            d.isoformat(): 0 for d in pd.date_range('2026-10-14', periods=8)}}
+        out = e.summarize(raw)['physical']['norway']
+        self.assertIsNone(out['destinations']['de']['value'])  # No cross-date subtraction.
+        self.assertEqual(out['destinations']['nl']['value'], .095)
+        troll = next(row for row in out['outages']['rows'] if row[1] == 'Troll')
+        self.assertEqual(troll[2:], [0, 0])
+        del raw['dashboard']['maintenance'][key]['points']['2026-10-18T00:00:00']
+        troll = next(row for row in e.summarize(raw)['physical']['norway']['outages']['rows'] if row[1] == 'Troll')
+        self.assertEqual(troll[2:], [0, None])
+
+    def test_dashboard_archive_ids_and_metadata_failure_are_explicit(self):
+        sid = e.MAINT_PREFIX + 'Troll'
+        def scroll(query, **kwargs):
+            if e.MAINT_PREFIX in query:
+                return [{'series_id': sid + '@asof:2026-10-14T22:59:59',
+                         'fields': {'unit': 'mcm_d', 'frequency': 'daily', 'lifecycle_stage': 'forecast'},
+                         'points': pd.Series([9.], index=pd.to_datetime(['2026-10-14']))}]
+            # A wrong-country or wrong-unit facility invalidates that country;
+            # it cannot silently disappear into an apparently complete total.
+            return [{'series_id': 'bad-facility', 'fields': {'unit': 'GWh', 'frequency': 'daily'},
+                     'points': pd.Series(dtype=float)}]
+        conn = SimpleNamespace(scroll=scroll, get_series=lambda *a, **k: {'fields': {}, 'points': pd.Series(dtype=float)})
+        out = e.collect_dashboard(conn, pd.Timestamp('2026-10-14'), '2026-10-14T22:59:59')
+        self.assertEqual(out['maintenance'][sid.lower()]['sid'], sid)
+        self.assertIn('agsi_de', out['errors'])
+        self.assertNotIn('de', out['storage'])
+
 
 if __name__ == '__main__':
     unittest.main()
