@@ -1,0 +1,4 @@
+# Proprietary analyst source workbooks must stay local.
+*.xlsx
+*.xlsm
+*.xlsb
