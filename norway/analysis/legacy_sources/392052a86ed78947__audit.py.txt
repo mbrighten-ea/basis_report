@@ -1,0 +1,68 @@
+"""Bounded source alignment and read-only safety receipts for this run."""
+import sys
+sys.dont_write_bytecode = True
+from pathlib import Path
+import json
+import shutil
+from datetime import datetime, timezone
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT))
+from norway.analysis.forecast_decision_validation.run import safety_snapshot, sha256
+
+OUT = Path(__file__).parent
+mode = sys.argv[1]
+if mode in ('before', 'after'):
+    receipt = safety_snapshot()
+    with (OUT / (mode + '-safety.json')).open('x', encoding='utf-8') as stream:
+        json.dump(receipt, stream, indent=2)
+    if mode == 'before':
+        for name in receipt['files']:
+            if name.startswith(('norway/', 'docs/')) and not name.endswith(('.pyc', '.xlsx')):
+                target = OUT / 'before' / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / name, target)
+    else:
+        before = json.loads((OUT/'before-safety.json').read_text())
+        changed = [name for name, digest in before['files'].items() if receipt['files'].get(name) != digest]
+        print(json.dumps({'changed': changed, 'index_unchanged':before['index_sha256']==receipt['index_sha256'],
+            'git_status_unchanged':before['status']==receipt['status']}))
+    print(mode, len(receipt['files']), 'files recorded')
+elif mode in ('source', 'history'):
+    from norway import review, sources
+    from norway.workbooks import opened, DEFAULT_STATE
+    from eod.extract import fetch
+    # Read the accepted registration, not a newly opened or refreshed workbook.
+    bundle = json.loads((ROOT/'outputs/norway_review/norway-2026-11_2026-11-02_13-36.json').read_text())
+    reg = bundle['registration_id']
+    registrations = [json.loads(p.read_text()) for p in (DEFAULT_STATE/'.state/registrations').glob('*.json')]
+    registrations = [r for r in registrations if 'excel_files' in r['sources']['flows']['original_path']]
+    print(json.dumps([{'id':r['id'][:12],'registered':r['registered_at'],'flows_sha':r['sources']['flows']['sha256']} for r in registrations]))
+    chosen = {r['sources']['flows']['sha256']:r for r in registrations} if mode == 'history' else {'current':{'id':reg}}
+    by_date = {}
+    for registration in sorted(chosen.values(),key=lambda r:r.get('registered_at','')):
+        with opened(DEFAULT_STATE, registration['id']) as (record, books):
+            tracking = books['flows']['sheets']['Tracking']
+            dates = sorted({c['value'][:10] for address,c in tracking.items()
+                if address.startswith('B') and isinstance(c['value'],str) and c['value'].startswith('2026-')})
+            months = sorted({d[:7] for d in dates if '2026-08' <= d[:7] <= '2026-11'})
+            records = [r for month in months for r in review.daily_observations(books['flows'],month,'2026-11-02')]
+            locations = {c['value'][:10]:{'cell':'Tracking!C'+address[1:], 'format':tracking.get('C'+address[1:],{}).get('style'),
+                'cached_total':tracking.get('C'+address[1:],{}).get('value')}
+                for address,c in tracking.items() if address.startswith('B') and isinstance(c['value'],str)}
+            for row in records:
+                by_date[row['date']]={**row,**locations[row['date']], 'registration':record['id'],
+                    'flows_sha256':record['sources']['flows']['sha256'],'registered_at':record['registered_at']}
+            print('Tracking',record['id'][:12],len(records),min((r['date'] for r in records),default=None),max((r['date'] for r in records),default=None))
+    rows = sorted(by_date.values(),key=lambda r:r['date'])
+    if not rows:
+        raise ValueError('No Tracking overlap')
+    sid = r'teams\natural_gas\EU_dashboard\norwegian_imports_actual'
+    stamp = datetime.now(timezone.utc).isoformat()
+    request = dict(sid=sid, df=min(r['date'] for r in rows),dt=max(r['date'] for r in rows),cutoff=stamp[:19])
+    response = fetch(sources.connection(), sid, request['cutoff'], request['df'],request['dt'])
+    receipt = dict(registration_id=reg, workbooks=bundle['sources'],retrieved_at=stamp,request=request,
+        response=response,workbook_rows=rows)
+    with (OUT/(mode+'-capture.json')).open('x',encoding='utf-8') as stream:
+        json.dump(receipt,stream,indent=2,allow_nan=False)
+    print(json.dumps({'tracking_days':len(rows),'first':request['df'],'last':request['dt'],
+        'provider_points':len(response['points']),'metadata':{k:response['fields'].get(k) for k in ('frequency','unit','source','country')}}))

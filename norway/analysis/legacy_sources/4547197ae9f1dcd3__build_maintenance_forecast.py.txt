@@ -1,0 +1,20 @@
+"""Explicit read-only seasonal data study, retained for immutable-run replay."""
+import json
+from norway import maintenance, maintenance_forecast as model, sources
+from norway.workbooks import DEFAULT_STATE, ROOT
+
+original_cache = sources.cached_read
+def traced(state,category,identity,load,force=False):
+    print('Read', identity.get('reader'), identity.get('month'), identity.get('cutoff',''),flush=True)
+    r = original_cache(state,category,identity,load,force)
+    print('Done',r['available'],flush=True)
+    return r
+sources.cached_read = traced
+data = maintenance.historical_forecast_data(DEFAULT_STATE,'2026-10','2026-10-19',12)
+(ROOT / '.agent/seasonal-maintenance-data.json').write_text(json.dumps(data,indent=2),encoding='utf-8')
+for target in ('remaining_days_rate_revision_mcm_d','new_unplanned_remaining_mcm_d'):
+    result = model.estimate(data['samples'],'2026-10','2026-10-19',12,target=target)
+    print(target,{k:v for k,v in result.items() if k not in ('samples','backtest')})
+    print('Validation scores',result['backtest']['scores'])
+print('Metadata proof', (data['archive_verification'].get('data') or {}).get('verified'))
+print('Samples',[(s['month'],s['classification']['supported'],s['classification'].get('new_event_count')) for s in data['samples']], 'Missing',data['missing'])

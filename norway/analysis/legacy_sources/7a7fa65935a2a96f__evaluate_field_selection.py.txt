@@ -1,0 +1,44 @@
+"""Frozen-workbook rule exercises; deliberately not claimed as historical accuracy."""
+import json
+from norway import candidates, maintenance, production, profiles, review
+from norway.workbooks import ROOT, cell, month_row, opened
+
+cases = []
+with opened() as (record, books):
+    b = books['production']
+    for month in ('2026-01', '2026-07', '2026-10', '2026-12'):
+        row = month_row(b, production.SHEET, 'E', month)
+        fields = production.registry(b, row)
+        for day in (2, 15, 27):
+            as_of = month + f'-{day:02}'
+            evidence = maintenance.analyse(None, b, row, month, as_of)
+            for f in fields:
+                f['profile_diagnostics'] = profiles.inspect(b, row, f, as_of)
+                f['operational_evidence'] = maintenance.field_events(evidence, f['field'], as_of)
+            baseline = cell(b, production.SHEET, f'HN{row}')
+            d = production.diagnostics(baseline, baseline + 5., month, [month + f'-{n:02}' for n in range(1,day + 1)])
+            for residual in (5., -5.):
+                scenarios = candidates.generate(b, row, d, fields, evidence, {'difference_from_workbook_mcm_d':residual})
+                cases.append({'data_kind':'frozen snapshot rule exercise; synthetic aggregate residual and coverage',
+                    'month':month,'review_date':as_of,'residual_mcm_d':residual,'field_components':len(fields),
+                    'eligible_inputs':sum(f['candidate_diagnostics']['eligible'] for f in fields),
+                    'selected':[{'field':s['field_evaluations'][0]['field'],'rule':s['rule_id'],
+                        'change_mcm_d':s['gassco_change_mcm_d'],'reason':s['field_evaluations'][0]['reason_for_review']}
+                        for s in scenarios if s.get('changes') and s.get('priority',3)<3]})
+    registrations = []
+    for p in (ROOT/'outputs/norway_review/.state/registrations').glob('*.json'):
+        r = json.loads(p.read_text(encoding='utf-8'))
+        registrations.append({'registered_at':r['registered_at'], 'id':r['id'],
+            'production_sha256':r['sources']['production']['sha256'],
+            'production_source_vintage':r['sources']['production'].get('source_vintage')})
+    report = {'methodology_version':'field-rules-1','cases':cases,'registered_vintages':registrations,
+        'historical_quality_evaluation':{'supported':False,
+            'reason':'No timestamped paired pre-outcome field forecast vintages and field publication vintages. Current raw observations end in July; earlier model rows use realised-source branches. Retrospective detection rates, false-positive rates, weekly stability and accuracy improvements cannot be estimated honestly.',
+            'synthetic_tests':'Calendar/direction matrix and explicit false-positive, seasonal, ramp, maintenance, capacity and interaction fixtures; not historical skill estimates'},
+        'original_file_status':record['original_file_status']}
+    dest = ROOT/'.agent/field-selection-evaluation.json'
+    dest.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+    for c in cases:
+        if c['review_date'].endswith('-15'):
+            print(c['month'],c['residual_mcm_d'],c['eligible_inputs'],[(s['field'],round(s['change_mcm_d'],3),s['rule']) for s in c['selected']])
+    print('Registered vintages:',len(registrations),'Historical accuracy evaluation: unsupported')

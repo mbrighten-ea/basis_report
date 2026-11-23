@@ -1,0 +1,151 @@
+"""Add diagnostic questions to every workbook component without suggesting trades.
+
+Flags identify comparisons to investigate. They are not production forecasts,
+physical-capacity estimates, or approved changes to the dashboard's rules.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import csv
+import datetime as dt
+import json
+from pathlib import Path
+import pickle
+import re
+
+from diagnose_fields import additive_tail, column, month_index, numeric
+
+
+def assess(field: dict, reporting_month: str) -> dict:
+    rate = field["forecast_mcm_d"]
+    maintenance = field["maintenance"] or {}
+    references = [r for r in field["trends"].values()
+                  if r and r["consecutive_months"]]
+    projected = [r["projected_mcm_d"] for r in references]
+    slopes = [r["slope_mcm_d_per_month"] for r in references]
+    flags = []
+    if not numeric(rate):
+        scope = "missing cached component; do not silently interpret as zero"
+        flags.append("MISSING_COMPONENT")
+    elif field["pipeline_coefficient"] < 0:
+        scope = "negative aggregate coefficient; investigate aggregate formula"
+        flags.append("NEGATIVE_AGGREGATE_COEFFICIENT")
+    elif field["pipeline_coefficient"] == 0:
+        scope = "outside this pipeline aggregate; inspect separately"
+        flags.append("OUTSIDE_PIPELINE_SCOPE")
+    elif rate == 0:
+        scope = "zero component; check lifecycle/startup before comparing history"
+        flags.append("ZERO_OR_FUTURE_COMPONENT")
+    else:
+        scope = "active component in pipeline aggregate"
+    if field["latest_actual_month"]:
+        lead = month_index(dt.datetime.fromisoformat(reporting_month + "-01")) - month_index(
+            dt.datetime.fromisoformat(field["latest_actual_month"] + "-01"))
+    else:
+        lead = None
+        flags.append("NO_MATCHED_FIELD_ACTUALS")
+    if lead is not None and lead > 2:
+        flags.append("ACTUALS_LAG_MORE_THAN_REVIEW_TWO_MONTH_REFERENCE")
+    if maintenance:
+        flags.append("EXPLICIT_MAINTENANCE_COMPARE_NET_WITH_NET")
+        if maintenance.get("deduction_mcm_d", 0) > 0:
+            flags.append("MAINTENANCE_ALREADY_DEDUCTED")
+    if field["family"] in {"annual_net_recurrence", "historical_average_net"}:
+        flags.append("HISTORICAL_NET_PROFILE_MAY_EMBED_OLD_OUTAGES")
+    if field["family"] == "generic_age_profile":
+        flags.append("GENERIC_AGE_PROFILE_REQUIRES_RAMP_AND_DIP_CHECK")
+    if field["family"] == "commercial_regression":
+        flags.append("SWING_FIELD_SPECIAL_SCOPE_AND_ANNUAL_BUDGET")
+    if field["additive_manual_mcm_d"]:
+        flags.append("MANUAL_OFFSET_ALREADY_INCLUDED")
+    if slopes and all(x < 0 for x in slopes):
+        direction = "negative in all available 3/6/12-month windows"
+        flags.append("CONSISTENT_RAW_DECLINE")
+    elif slopes and all(x > 0 for x in slopes):
+        direction = "positive in all available 3/6/12-month windows"
+        flags.append("CONSISTENT_RAW_GROWTH_CHECK_RAMP")
+    else:
+        direction = "mixed, flat or insufficient historical windows"
+        flags.append("WINDOW_SENSITIVE_OR_LIMITED_HISTORY")
+    if numeric(rate) and projected:
+        if rate < min(projected):
+            comparison = "below all raw net-trend references; reconcile maintenance/scope first"
+        elif rate > max(projected):
+            comparison = "above all raw net-trend references; reconcile maintenance/scope first"
+        else:
+            comparison = "inside raw net-trend reference spread, not a confidence interval"
+    else:
+        comparison = "unavailable"
+    return {
+        "field": field["field"], "cell": field["cell"], "scope": scope,
+        "family": field["family"], "workbook_mcm_d": rate,
+        "pipeline_coefficient": field["pipeline_coefficient"],
+        "latest_actual_month": field["latest_actual_month"],
+        "latest_actual_mcm_d": field["latest_actual_mcm_d"],
+        "actual_lead_months": lead, "trend_direction": direction,
+        "raw_reference_low_mcm_d": min(projected) if projected else None,
+        "raw_reference_high_mcm_d": max(projected) if projected else None,
+        "raw_reference_comparison": comparison,
+        "maintenance_deduction_mcm_d": maintenance.get("deduction_mcm_d"),
+        "maintenance_source": maintenance.get("construction"),
+        "manual_offset_mcm_d": field["additive_manual_mcm_d"],
+        "checks_to_run": "; ".join(flags),
+        "decision": "diagnostic review only; no automatic adjustment authorised",
+    }
+
+
+def run(root: Path) -> list:
+    evidence = json.loads((root / "field_evidence.json").read_text(encoding="utf-8"))
+    rows = [assess(field, evidence["reporting_month"]) for field in evidence["fields"]]
+    with (root / "field_review.csv").open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    with (root / "_work" / "cells.pkl").open("rb") as handle:
+        sheets = pickle.load(handle)
+    values = sheets["Production mcm_d"]["values"]
+    formulas = sheets["Production mcm_d"]["formulas"]
+    row = evidence["production_row"]
+    periods = range(row, row + 12)
+    weighted_volume = sum(values[f"L{r}"] * values[f"D{r}"] for r in periods) / 1000
+    gross = values[f"BK{row}"]
+    deduction = values[f"BJ{row}"]
+    ormen = next(field for field in evidence['fields'] if field['column'] == 'BI')
+    source = ormen['maintenance']['source_capacity_mcm_d']
+    left_offset = additive_tail(formulas[f'GK{row-1}']) or 0.0
+    right_offset = additive_tail(formulas[f'GK{row+1}']) or 0.0
+    current_offset = additive_tail(formulas[f'GK{row}']) or 0.0
+    # Cell-specific examples are labelled examples, never general selection rules.
+    checks = {
+        "scope": "snapshot-specific numerical examples; not a production simulator",
+        "troll_annual_volume": {
+            "cell": f"Production mcm_d!M{row}", "formula": formulas[f"M{row}"],
+            "cached_bcm": values[f"M{row}"], "day_weighted_bcm": weighted_volume,
+            "difference_bcm": weighted_volume - values[f"M{row}"],
+        },
+        "ormen_deduction": {
+            "gross_mcm_d": gross, "effective_deduction_mcm_d": deduction,
+            "current_source_capacity_mcm_d": source,
+            "manual_offset_inside_deduction_mcm_d": additive_tail(formulas[f"BJ{row}"]),
+            "effective_minus_source_mcm_d": deduction - source,
+            "warning": "capacity source and effective model gas-loss assumption are not independent physical measurements",
+        },
+        "halten_generic_profile_sensitivity": {
+            "basis": "interpolate adjacent generic core values; retain the review month's existing manual component",
+            "workbook_mcm_d": values[f"GK{row}"],
+            "alternative_mcm_d": (values[f"GK{row-1}"] - left_offset + values[f"GK{row+1}"] - right_offset) / 2 + current_offset,
+            "status": "conditional profile-repair sensitivity, not an adopted field forecast",
+        },
+        "negative_aggregate_coefficients": {key: value for key, value in evidence['aggregate_coefficients'].items() if value < 0},
+    }
+    (root / "targeted_checks.json").write_text(json.dumps(checks, indent=2), encoding="utf-8")
+    print("Coverage:", len(rows), dict(Counter(x['scope'] for x in rows)))
+    print("Snapshot examples written to targeted_checks.json")
+    return rows
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, default=Path(__file__).resolve().parent)
+    run(parser.parse_args().output)

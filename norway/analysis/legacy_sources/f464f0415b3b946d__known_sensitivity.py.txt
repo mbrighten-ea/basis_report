@@ -1,0 +1,34 @@
+"""A dated model sensitivity only: not an independently verified gas-loss input."""
+import json,sys
+from pathlib import Path
+OUT=Path(__file__).parent;ROOT=OUT.parents[2];sys.path.insert(0,str(ROOT))
+from norway.workbooks import DEFAULT_STATE,opened,cell
+from norway.formulas import tree,evaluate
+bundle=json.loads((OUT/'prepared.json').read_text())
+calendar=bundle['maintenance']['workbook_calendar']
+sources={r['sid'].lower():r['profile_mcm_d'] for r in bundle['maintenance']['daily_model_profiles']}
+changes={d:0. for d in calendar['daily_mcm_d'] if d>bundle['data_as_of']}
+rows=[]
+with opened(DEFAULT_STATE,bundle['registration_id']) as (_,books):
+    for mapped in calendar['mapping']:
+        if not mapped['quantified']:continue
+        f=next(r for r in bundle['maintenance']['field_maintenance'] if r['column']==mapped['column'])
+        points=sources.get(mapped['daily_source_sid'].lower())
+        if not points or len(points)!=30:raise ValueError('Missing model sensitivity source')
+        profile=dict(zip(calendar['daily_mcm_d'],points))
+        deduction=f['deduction_cell'].rsplit('!',1)[1]
+        field_change={}
+        for day in changes:
+            value=evaluate(tree(f['net_formula']),lambda sn,a:profile[day]+f['manual_offset_mcm_d']
+                if sn=='Production mcm_d' and a==deduction else cell(books['production'],sn,a),'Production mcm_d')
+            delta=value-mapped['daily_net_mcm_d'][day]
+            field_change[day]=delta;changes[day]+=delta
+        if any(abs(v)>1e-8 for v in field_change.values()):
+            rows.append({'field':f['field'],'daily_net_gas_changes':field_change,'monthly_effect':sum(field_change.values())/30})
+arithmetic=json.loads((OUT/'arithmetic.json').read_text())
+result={'status':'Sensitivity only; net site throughput/overlap is not independently verified',
+    'model_source_vintage':bundle['maintenance']['as_of'], 'actuals_cutoff':bundle['data_as_of'],
+    'fields':rows,'daily_incremental_known':changes,'known_monthly':sum(changes.values())/30,
+    'conditional_adjustment':arithmetic['quantified_subtotal_before_unresolved_known']+sum(changes.values())/30}
+(OUT/'known-sensitivity.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
+print(json.dumps({k:v for k,v in result.items() if k not in ('fields','daily_incremental_known')},indent=2))

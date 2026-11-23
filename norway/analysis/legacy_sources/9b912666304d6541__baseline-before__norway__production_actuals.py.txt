@@ -1,0 +1,290 @@
+"""Observed-data boundary, separate from workbook forecasts and maintenance reads.
+
+Live reads remain disabled until an exact national production scope AND day basis
+are verified. The imports candidate matching Tracking is not that verification.
+Snapshots are append-only and saved reviews embed their original observations.
+"""
+import calendar
+from copy import deepcopy
+from datetime import date, datetime, timedelta, timezone
+import hashlib
+import json
+from zoneinfo import ZoneInfo
+
+from . import sources
+from .production import numeric
+from .workbooks import state_path, write_json
+
+TTL_SECONDS = 3600
+NATIONAL_SOURCE = None
+BLOCKER = ('Live production disabled: the matching Shooju pipeline-import series '
+    'has unverified national production scope, destination coverage and gas-day basis. '
+    'Showing workbook Tracking observations, frozen at workbook capture.')
+
+
+def identity(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def validate_source(source):
+    required = ('sid', 'provider', 'definition', 'scope', 'timezone', 'day_start_hour',
+        'unit', 'evidence', 'verified', 'frequency', 'lifecycle_stage', 'country', 'metadata')
+    if not source or any(k not in source for k in required) or source['verified'] is not True:
+        raise ValueError('No verified national daily actuals mapping')
+    if (source['frequency'] != 'daily' or source['lifecycle_stage'] != 'actual'
+            or source['country'] != 'Norway' or source['unit'] not in ('mcm', 'mcm_d', 'bcm')
+            or not isinstance(source['day_start_hour'], int) or not 0 <= source['day_start_hour'] < 24
+            or not isinstance(source['metadata'], dict) or not source['metadata']
+            or any(not isinstance(source[k], str) or not source[k].strip()
+                for k in ('sid', 'provider', 'definition', 'scope', 'evidence'))):
+        raise ValueError('Incompatible national daily actuals contract')
+    ZoneInfo(source['timezone'])
+
+
+def request_parameters(source, month, retrieved_at):
+    validate_source(source)
+    first = date.fromisoformat(month + '-01')
+    stamp = datetime.fromisoformat(retrieved_at)
+    if stamp.tzinfo is None:
+        raise ValueError('Retrieval time must include timezone')
+    return {'sid': source['sid'], 'df': first.isoformat(),
+        'dt': first.replace(day=calendar.monthrange(first.year, first.month)[1]).isoformat(),
+        'cutoff': stamp.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')}
+
+
+def normalize(response, source, month, retrieved_at):
+    """Accept only complete, date-labelled days; never average intraday points.
+
+    A daily mcm volume divided by its one labelled reporting day is mcm/d.
+    Monthly bcm and intraday rates require different adapters and are rejected.
+    Duplicate identical dates collapse; conflicting duplicates fail closed.
+    """
+    request = request_parameters(source, month, retrieved_at)
+    fields = response.get('fields', {})
+    if response.get('sid', '').split('@', 1)[0].lower() != source['sid'].lower():
+        raise ValueError('Actuals SID mismatch')
+    expected = {'unit': source['unit'], 'frequency': 'daily', 'lifecycle_stage': 'actual',
+        'country': 'Norway', 'source': source['provider']}
+    if any(fields.get(k) != v for k, v in expected.items()):
+        raise ValueError('Actuals definition/metadata mismatch')
+    if any(fields.get(k) != v for k, v in source['metadata'].items()):
+        raise ValueError('Actuals scope/definition metadata changed')
+    stamp = datetime.fromisoformat(retrieved_at)
+    local = stamp.astimezone(ZoneInfo(source['timezone']))
+    complete_through = (local - timedelta(hours=source['day_start_hour'])).date() - timedelta(days=1)
+    points = response.get('points', {})
+    items = points.items() if isinstance(points, dict) else points
+    values, excluded = {}, []
+    for label, raw in items:
+        dt = datetime.fromisoformat(str(label))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(ZoneInfo(source['timezone']))
+        if (dt.hour, dt.minute, dt.second, dt.microsecond) != (0, 0, 0, 0):
+            raise ValueError('Expected daily date labels, not intraday observations')
+        day = dt.date().isoformat()
+        details = raw if isinstance(raw, dict) else {'value': raw}
+        published = details.get('published_at')
+        if published and (datetime.fromisoformat(published).tzinfo is None
+                or datetime.fromisoformat(published) > stamp):
+            excluded.append({'date': day, 'reason': 'publication unavailable at retrieval'})
+            continue
+        if day[:7] != month or dt.date() > complete_through or details.get('complete') is False:
+            excluded.append({'date': day, 'reason': 'outside complete reporting days'})
+            continue
+        value = details.get('value')
+        if not numeric(value) or value < 0:
+            excluded.append({'date': day, 'reason': 'missing or invalid observation'})
+            continue
+        value = float(value) * (1000 if source['unit'] == 'bcm' else 1)
+        if day in values and values[day] != value:
+            raise ValueError('Conflicting duplicate daily actuals')
+        values[day] = value
+    if not values:
+        raise ValueError('No complete observed production days')
+    last = max(values)
+    missing = [month + f'-{d:02}' for d in range(1, int(last[-2:]) + 1)
+        if month + f'-{d:02}' not in values]
+    snapshot = {'source': deepcopy(source), 'month': month, 'request': request,
+        'retrieved_at': retrieved_at, 'source_publication_at': response.get('publication_at'),
+        'provider_updated_at': fields.get('meta.updated_at'),
+        'observation_cutoff': last, 'unit': 'mcm/d', 'missing_dates': missing,
+        'observations': [{'date': d, 'actual_mcm_d': values[d]} for d in sorted(values)],
+        'excluded': excluded, 'content_sha256': identity(response),
+        'publication_note': 'Retrieval time is not a source publication time'}
+    snapshot['snapshot_id'] = identity(snapshot)
+    return snapshot
+
+
+def folder(state, source, month):
+    return state_path(state) / 'production_actuals' / identity(source) / month
+
+
+def latest(state, source, month):
+    validate_source(source)
+    records = []
+    for path in folder(state, source, month).glob('*.json'):
+        record = json.loads(path.read_text(encoding='utf-8'))
+        if record.get('source') != source or record.get('month') != month:
+            raise ValueError('Actuals cache identity mismatch')
+        if identity({k: v for k, v in record.items() if k != 'snapshot_id'}) != record['snapshot_id']:
+            raise ValueError('Actuals snapshot content mismatch')
+        records.append(record)
+    return max(records, key=lambda r: r['retrieved_at'], default=None)
+
+
+def fetch(source, request):
+    """One explicit read through the existing credential/provider adapter."""
+    from eod.extract import fetch as provider_fetch
+    return provider_fetch(sources.connection(), source['sid'], request['cutoff'], request['df'], request['dt'])
+
+
+def refresh(state, source, month, *, now=None, force=False, loader=None):
+    """Whole-month overlap detects revisions; failed responses retain valid cache."""
+    if source is None:
+        return {'snapshot': None, 'status': 'disabled', 'message': BLOCKER}
+    loader = loader or fetch
+    validate_source(source)
+    stamp = datetime.fromisoformat(now).astimezone(timezone.utc).isoformat() if now else datetime.now(timezone.utc).isoformat()
+    prior = latest(state, source, month)
+    age = (datetime.fromisoformat(stamp) - datetime.fromisoformat(prior['retrieved_at'])).total_seconds() if prior else None
+    if not force and prior and age <= TTL_SECONDS:
+        return {'snapshot': prior, 'status': 'cached', 'message': 'Last successful Shooju observations'}
+    if not sources.network_allowed():
+        return {'snapshot': prior, 'status': 'offline', 'message': 'Offline replay; no actuals request'}
+    try:
+        response = loader(source, request_parameters(source, month, stamp))
+        current = normalize(response, source, month, stamp)
+        # A delayed request must not supersede a newer successful capture.
+        newest = latest(state, source, month)
+        if newest and newest['retrieved_at'] > stamp:
+            return {'snapshot': newest, 'status': 'cached', 'message': 'Newer actuals capture retained'}
+        if newest and (current['observation_cutoff'] < newest['observation_cutoff']
+                or set(r['date'] for r in newest['observations']) - set(r['date'] for r in current['observations'])):
+            raise ValueError('Response would remove previously reported days')
+        path = folder(state, source, month) / (current['snapshot_id'] + '.json')
+        if not path.exists():
+            write_json(path, current)
+        revised = [r['date'] for r in current['observations'] if newest and any(
+            p['date'] == r['date'] and p['actual_mcm_d'] != r['actual_mcm_d'] for p in newest['observations'])]
+        return {'snapshot': current, 'status': 'updated', 'revised_dates': revised,
+            'message': 'Shooju observations refreshed' + ('; earlier days revised' if revised else '')}
+    except Exception as exc:
+        # Provider exceptions can contain authentication/query details: expose type only.
+        return {'snapshot': latest(state, source, month) or prior, 'status': 'error',
+            'message': 'Actuals refresh failed (' + type(exc).__name__ + '); last successful observations retained'}
+
+
+def session_actuals(session, state, bundle, *, force=False, source=None, loader=None, now=None):
+    """At most one opening fetch; widgets/navigation never check the TTL again."""
+    if bundle.get('actuals_replay'):
+        return {'snapshot': bundle.get('actuals_snapshot'), 'status': 'replay',
+            'message': 'Saved actuals evidence; refresh disabled during replay'}
+    key = identity({'source': source, 'month': bundle['reporting_month'], 'forecast': bundle['registration_id']})
+    results = session.setdefault('actuals_sessions', {})
+    if force or key not in results:
+        results[key] = refresh(state, source, bundle['reporting_month'], force=force, loader=loader, now=now)
+    return results[key]
+
+
+def status(bundle, result):
+    forecast = bundle['sources']['production']
+    vintage = forecast.get('source_vintage')
+    dated = vintage or forecast.get('registered_at', '')[:10] or 'not established'
+    qualification = '' if vintage else ' (snapshot captured; publication date unverified)'
+    snapshot = result.get('snapshot')
+    cutoff = snapshot['observation_cutoff'] if snapshot else bundle['production']['diagnostics']['data_as_of']
+    origin = 'Shooju' if snapshot else 'workbook Tracking; frozen'
+    fetched = '; fetched ' + snapshot['retrieved_at'] if snapshot else ''
+    return (f'Forecast dated {dated}{qualification}', f'Actuals through {cutoff} · {origin}{fetched}')
+
+
+def advance_assumptions(controls, old_diagnostics, diagnostics):
+    """Consume elapsed dates without reapplying their selected future losses.
+
+    Scalar loss volumes already mean a uniform remaining-day spread in the
+    existing engine. Preserve that rate on the surviving dates; never move a
+    consumed loss volume into the future. Keep the original controls as evidence.
+    """
+    if diagnostics['data_as_of'] <= old_diagnostics['data_as_of']:
+        return
+    dates = [diagnostics['data_as_of'][:7] + f'-{day:02}'
+        for day in range(diagnostics['elapsed_days'] + 1, diagnostics['days_in_month'] + 1)]
+    controls.setdefault('actuals_rollforward', []).append({'from':old_diagnostics['data_as_of'],
+        'through':diagnostics['data_as_of'], 'forecast_inputs':deepcopy(controls.get('forecast_inputs', {})),
+        'known_maintenance_change':deepcopy(controls.get('known_maintenance_change'))})
+    known = controls.get('known_maintenance_change')
+    if known:
+        if not dates or known['end'] < dates[0]:
+            controls['known_maintenance_change'] = None
+        else:
+            controls['known_maintenance_change'] = {**known, 'start':max(known['start'], dates[0])}
+    inputs = deepcopy(controls.get('forecast_inputs', {}))
+    for key in ('remaining_daily_net_production_mcm_d', 'embedded_daily_production_loss_mcm_d'):
+        if isinstance(inputs.get(key), dict):
+            inputs[key] = {d:v for d,v in inputs[key].items() if d in dates}
+    losses = []
+    for original in inputs.get('losses', []):
+        loss = deepcopy(original)
+        profile = loss.get('daily_production_loss_mcm_d')
+        if profile is None and old_diagnostics['remaining_days']:
+            volume = loss.get('total_lost_volume_mcm')
+            if volume is None:
+                volume = loss['full_month_average_loss_mcm_d'] * diagnostics['days_in_month']
+            profile = {d:volume / old_diagnostics['remaining_days'] for d in dates}
+            loss.pop('total_lost_volume_mcm', None)
+            loss.pop('full_month_average_loss_mcm_d', None)
+        profile = {d:v for d,v in (profile or {}).items() if d in dates}
+        if profile:
+            loss['daily_production_loss_mcm_d'] = profile
+            losses.append(loss)
+    if 'losses' in inputs:
+        inputs['losses'] = losses
+    controls['forecast_inputs'] = inputs
+
+
+def attach(bundle, snapshot, *, maintenance_history=None):
+    """Recompute through the existing engine; never reconstruct the forecast path.
+
+    requested_as_of remains the draft/forecast origin, so advancing observations
+    cannot clear selections. Diagnostics carry the independent actual cutoff.
+    Matching-horizon maintenance history must come from saved evidence, not from
+    rolling an old as-of event catalogue forward or reusing a different horizon.
+    """
+    from . import production, forecast, maintenance_forecast
+    validate_source(snapshot['source'])
+    if identity({k:v for k,v in snapshot.items() if k != 'snapshot_id'}) != snapshot['snapshot_id']:
+        raise ValueError('Actuals snapshot content mismatch')
+    if snapshot['month'] != bundle['reporting_month']:
+        raise ValueError('No matching workbook forecast for actuals month')
+    result = deepcopy(bundle)
+    daily = deepcopy(snapshot['observations'])
+    d = production.diagnostics(bundle['production']['diagnostics']['forecast_mcm_d'],
+        sum(r['actual_mcm_d'] for r in daily) / len(daily), snapshot['month'], [r['date'] for r in daily])
+    d['review_as_of'] = snapshot['observation_cutoff']
+    result['production'].update(diagnostics=d, daily_comparison=daily)
+    comparison = result['production'].get('mtd_reconciliation')
+    if comparison:
+        comparison.update(dashboard_mcm_d=d['actual_mtd_mcm_d'], dashboard_days=len(daily),
+            notice='Workbook HP is a frozen cache; the independent actuals snapshot has its own dates and vintage.')
+    result['actuals_snapshot'] = deepcopy(snapshot)
+    result['source_run_id'] = bundle.get('source_run_id', bundle['run_id'])
+    result['run_id'] = identity({'forecast_run': result['source_run_id'], 'actuals': snapshot['snapshot_id']})
+    result['data_as_of'] = snapshot['observation_cutoff']
+    if maintenance_history is not None:
+        result['maintenance']['forecast_history'] = deepcopy(maintenance_history)
+    estimate = maintenance_forecast.assessment(result['maintenance'], d)
+    active = {'forecast_inputs':deepcopy(result['production'].get('operating_assumptions', {}))}
+    advance_assumptions(active, bundle['production']['diagnostics'], d)
+    inputs = active['forecast_inputs']
+    result['production']['operating_assumptions'] = inputs
+    result['actuals_assumptions_rollforward'] = active.get('actuals_rollforward', [])
+    standard = forecast.standard_maintenance(result['maintenance'], d, estimate['new_unplanned'], operating_assumptions=inputs)
+    bridge = forecast.practical_reconciliation(d, daily, inputs, estimate['new_unplanned'], standard['controls'],
+        site_impact=result['maintenance'].get('site_impact'), workbook_calendar=result['maintenance'].get('workbook_calendar'))
+    result['production']['conditional_forecast'] = bridge['scenario_outlook']
+    result['maintenance']['selected_forecast'] = estimate
+    result['maintenance']['production_rates'] = bridge['maintenance_impact_summary']
+    if d['remaining_days'] and not estimate['new_unplanned']['supported']:
+        result['warnings'] = [*result.get('warnings', []),
+            'Additional maintenance risk unavailable for this actuals horizon; no zero-loss inference. Load matching saved history or select an explicit assumption.']
+    return result

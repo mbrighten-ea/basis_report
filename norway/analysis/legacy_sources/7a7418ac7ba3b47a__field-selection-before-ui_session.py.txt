@@ -1,0 +1,68 @@
+"""Explicit UI operations. No timer, navigation or widget change performs live reads."""
+from datetime import date, datetime, timezone
+import json
+
+from . import ENGINE_VERSION, history, review
+from .workbooks import ingest, opened
+
+
+def calculate(state, month, as_of, registration=None, *, live=False):
+    bundle = review.analyse(state, month, as_of, registration, live=live, force=live)
+    history.save_run(state, bundle)
+    return bundle
+
+
+def initial(state):
+    """Reuse the last compatible run. First calculation is always workbook-only."""
+    with opened(state) as (record, _):
+        registration = record['id']
+    with history.database(state) as db:
+        row = db.execute('''SELECT payload FROM runs
+            WHERE json_extract(payload,'$.registration_id')=?
+            AND json_extract(payload,'$.formula_engine_version')=?
+            ORDER BY rowid DESC LIMIT 1''', (registration, ENGINE_VERSION)).fetchone()
+    if row:
+        return json.loads(row[0])
+    today = date.today()
+    return calculate(state, today.strftime('%Y-%m'), today.isoformat(), registration)
+
+
+def register_inputs(state, production_path, flows_path, month, as_of):
+    record = ingest(production_path, flows_path, state, force=False)
+    return calculate(state, month, as_of, record['id'])
+
+
+def update_external(state, bundle):
+    return calculate(state, bundle['reporting_month'], bundle['requested_as_of'], bundle['registration_id'], live=True)
+
+
+def change_period(state, bundle, month, as_of):
+    return calculate(state, month, as_of, bundle['registration_id'] if bundle else None)
+
+
+def external_expired(bundle):
+    records = bundle['maintenance'].get('retrieval_evidence', []) + [bundle['prices'],
+        bundle['source_freshness'].get('published_production', {})]
+    now = datetime.now(timezone.utc)
+    return any(r.get('available') and r.get('ttl_seconds') is not None and r.get('retrieved_at') and
+        (now - datetime.fromisoformat(r['retrieved_at'])).total_seconds() > r['ttl_seconds'] for r in records)
+
+
+def save_scenario(state, bundle, scenario, label):
+    # initial() may reuse a run; calculate() has already persisted new ones.
+    from .workbooks import now
+    return history.propose(state, bundle['run_id'], {**scenario, 'label': label,
+        'reporting_month': bundle['reporting_month'], 'registration_id': bundle['registration_id'],
+        'source_hashes': {role: source['sha256'] for role, source in bundle['sources'].items()},
+        'created_at': now(), 'applied': False, 'published': False})
+
+
+def comparable_flows(state, bundle):
+    saved = []
+    for scenario in history.proposals(state)[-50:]:
+        if scenario['kind'] != 'flows' or not scenario.get('outputs'):
+            continue
+        _, run = history.proposal(state, scenario['proposal_id'])
+        if run.get('registration_id') == bundle['registration_id'] and run.get('reporting_month') == bundle['reporting_month']:
+            saved.append(scenario)
+    return saved[-10:]

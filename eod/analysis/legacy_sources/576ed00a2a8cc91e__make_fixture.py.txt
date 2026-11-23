@@ -1,0 +1,15 @@
+import json
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[2]
+records = json.loads((root / '.agent/dealer_gamma/source_current.json').read_text())
+fields = ('current_tenor', 'unit', 'frequency', 'description', 'asset', 'direction',
+          'offset_price', 'offset_sigma', 'unit_price', 'api_obj',
+          'ea_client_additional_fields_obj', 'lifecycle_stage')
+for record in records.values():
+    record['fields'] = {k: v for k, v in record['fields'].items() if k in fields}
+    record['points'] = {k: v for k, v in record['points'].items() if k[:10] in ('2026-11-05', '2026-11-06')}
+path = root / 'eod/tests/fixtures/dealer_gamma_20261106.json'
+path.parent.mkdir(parents=True, exist_ok=True)
+path.write_text(json.dumps({'description': 'Actual Shooju reads on 2026-11-09; two observation labels at one archive cutoff, not release vintages.',
+                            'records': records}, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')

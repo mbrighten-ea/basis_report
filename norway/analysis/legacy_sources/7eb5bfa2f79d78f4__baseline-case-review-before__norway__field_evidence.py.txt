@@ -1,0 +1,286 @@
+"""Read-only views of retained candidate evidence; no new screening or sizing."""
+import pandas as pd
+import plotly.graph_objects as go
+
+from . import production, ui
+
+RULE_LABELS = {'OPERATING_FLEXIBILITY':'Operating flexibility', 'PROFILE_EXTREMUM':'Forecast-profile anomaly',
+    'MAINTENANCE_COMPARISON':'Maintenance comparison', 'OBSERVED_RANGE':'Historical operating range'}
+
+
+def observations(evaluation, field=None):
+    """Identify the actual months referenced by the saved rule inputs."""
+    metrics = (evaluation or {}).get('source_metrics', {})
+    points = {}
+    def add(month, value, use):
+        if month and production.numeric(value):
+            entry = points.setdefault(month, {'month':month,'mcm_d':value,'uses':[]})
+            if use not in entry['uses']:
+                entry['uses'].append(use)
+    for row in metrics.get('normal_observations', []):
+        add(row['month'], row['observed_mcm_d'], 'Operating distribution')
+    if (evaluation or {}).get('rule_id') == 'OBSERVED_RANGE' and field:
+        operating = field.get('candidate_diagnostics',{}).get('operating_range',{})
+        for row in operating.get('normal_observations',[]):
+            add(row['month'],row['observed_mcm_d'],'Trend / operating range')
+    for row in metrics.get('recent_observations', []):
+        add(row['month'], row['mcm_d'], 'Recent median')
+    for group in metrics.get('seasonal_evidence', []):
+        for month, value in zip(group['months'], group['observed_mcm_d']):
+            add(month, value, 'Seasonal comparison')
+    if field:
+        actuals = {row['month']:row.get('observed_mcm_d') for row in field['profile_diagnostics']['history']}
+        for point in points.values():
+            point['actual_mcm_d'] = actuals.get(point['month'])
+    return list(points.values())
+
+
+def monthly_chart(field, month, evaluation=None, analyst_value=None, months=24):
+    suggested = (evaluation or {}).get('proposed_output_mcm_d')
+    fig = ui.field_chart(field['profile_diagnostics']['history'], month, suggested, evaluation,
+        (evaluation or {}).get('maintenance'), history_months=months)
+    # The proposed point concerns this month alone; later forecasts remain workbook values.
+    fig.data = tuple(trace for trace in fig.data if trace.name != 'Proposed forecast')
+    for trace in fig.data:
+        if trace.name == 'Selected assumption':
+            trace.name = 'Suggested revision'
+            trace.text = [f'Suggested {suggested:.4f}']
+            trace.hovertemplate = '%{x|%b %Y}: %{y:.6f} mcm/d<extra>Suggested revision</extra>'
+    points = observations(evaluation,field)
+    cutoff = pd.Timestamp(month)-pd.DateOffset(months=months-1)
+    visible = [p for p in points if pd.Timestamp(p['month']) >= cutoff and production.numeric(p.get('actual_mcm_d'))]
+    if visible:
+        fig.add_trace(go.Scatter(x=pd.to_datetime([p['month'] for p in visible]),y=[p['actual_mcm_d'] for p in visible],
+            mode='markers',marker=dict(color=ui.BLUE,size=10,symbol='diamond-open'),name='Rule evidence',
+            customdata=[', '.join(p['uses'])+(f"; adjusted rule input {p['mcm_d']:.6f} mcm/d"
+                if abs(p['mcm_d']-p['actual_mcm_d'])>1e-8 else '') for p in visible],
+            hovertemplate='%{x|%b %Y}: %{y:.6f} mcm/d<br>%{customdata}<extra>Rule evidence</extra>'))
+    if production.numeric(analyst_value):
+        fig.add_trace(go.Scatter(x=[pd.Timestamp(month)],y=[analyst_value],name='Active Production assumption',
+            mode='markers',marker=dict(color=ui.NAVY,size=12,symbol='x'),
+            hovertemplate='%{x|%b %Y}: %{y:.6f} mcm/d<extra>Active Production assumption</extra>'))
+    if production.numeric(suggested):
+        original = evaluation['existing_forecast_mcm_d']
+        fig.add_annotation(x=0,y=1.14,xref='paper',yref='paper',showarrow=False,xanchor='left',
+            text=f'Workbook {original:.4f} → suggested {suggested:.4f} ({suggested-original:+.4f} mcm/d)')
+    fig.update_layout(height=390,margin=dict(l=12,r=18,t=55,b=55))
+    return fig
+
+
+def supporting_chart(evaluation, month):
+    if not evaluation:
+        return None
+    metrics, rule = evaluation['source_metrics'], evaluation['rule_id']
+    fig = go.Figure()
+    if rule == 'PROFILE_EXTREMUM' and len(metrics.get('adjacent_mcm_d', [])) == 2:
+        dates = [pd.Timestamp(month)+pd.DateOffset(months=i) for i in (-1,0,1)]
+        values = [metrics['adjacent_mcm_d'][0],evaluation['existing_forecast_mcm_d'],metrics['adjacent_mcm_d'][1]]
+        fig.add_trace(go.Bar(x=[d.strftime('%b %Y') for d in dates],y=values,name='Workbook net forecast',
+            marker_color=[ui.BLUE,ui.RED,ui.BLUE],hovertemplate='%{x}: %{y:.6f} mcm/d<extra>Workbook net forecast</extra>'))
+        if production.numeric(metrics.get('anchor_mcm_d')):
+            fig.add_hline(y=metrics['anchor_mcm_d'],line_dash='dot',line_color=ui.NAVY,
+                annotation_text=f"Maintenance/seasonal benchmark {metrics['anchor_mcm_d']:.4f}")
+    elif rule == 'MAINTENANCE_COMPARISON':
+        deduction = evaluation.get('maintenance') or {}
+        rows = [('Source unavailable capacity',metrics.get('source_mcm_d',deduction.get('source_assumption_mcm_d'))),
+            ('Workbook production deduction',metrics.get('effective_mcm_d',deduction.get('effective_deduction_mcm_d'))),
+            ('Workbook net production',evaluation['existing_forecast_mcm_d']),
+            ('Suggested net production',evaluation['proposed_output_mcm_d'])]
+        rows = [(name,value) for name,value in rows if production.numeric(value)]
+        if len(rows)<3:
+            return None
+        fig.add_trace(go.Bar(y=[r[0] for r in rows],x=[r[1] for r in rows],orientation='h',
+            marker_color=ui.BLUE,hovertemplate='%{y}: %{x:.6f} mcm/d<extra></extra>'))
+        ui.chart_style(fig,240,unit=None)
+        fig.update_xaxes(type='linear',tickformat=',.3~f',nticks=6,
+            title='Rate (mcm/d) · capacity and production are different quantities')
+        fig.update_yaxes(type='category',autorange='reversed')
+        fig.update_layout(hovermode='closest')
+        return fig
+    elif rule in ('OPERATING_FLEXIBILITY','OBSERVED_RANGE'):
+        original=evaluation['existing_forecast_mcm_d']
+        bounds=evaluation.get('adjustment_range',{})
+        endpoint=metrics.get('endpoint_mcm_d')
+        feasible=None
+        change=bounds.get('maximum_change_mcm_d') if evaluation['field_change_mcm_d']>=0 else bounds.get('minimum_change_mcm_d')
+        if production.numeric(change):
+            feasible=original+change
+        if not production.numeric(endpoint):
+            endpoint=feasible
+        rows = [('Workbook field forecast',original),
+            ('Historical evidence centre / benchmark',metrics.get('anchor_mcm_d')),
+            ('Screening / evidence endpoint',endpoint)]
+        if production.numeric(feasible) and production.numeric(endpoint) and abs(feasible-endpoint)>1e-8:
+            rows.append(('Feasible control endpoint',feasible))
+        rows.extend([('Conservative evidence point',metrics.get('target_mcm_d')),
+            ('Final suggested field forecast',evaluation['proposed_output_mcm_d'])])
+        rows = [(name,value) for name,value in rows if production.numeric(value)]
+        fig.add_trace(go.Scatter(y=[r[0] for r in rows],x=[r[1] for r in rows],mode='markers+text',
+            text=[f'{r[1]:.6f}' for r in rows],textposition='middle right',
+            marker=dict(color=[ui.NAVY]+[ui.BLUE]*(len(rows)-2)+[ui.RED],
+                symbol=['circle']*(len(rows)-1)+['diamond'],size=10),
+            hovertemplate='%{y}: %{x:.6f} mcm/d<extra></extra>'))
+        band = metrics.get('screening_band_mcm_d') or [metrics.get('lower_mcm_d'),metrics.get('upper_mcm_d')]
+        if all(production.numeric(v) for v in band):
+            fig.add_vrect(x0=band[0],x1=band[1],fillcolor=ui.BLUE,opacity=.07,line_width=0,
+                annotation_text='Historical screening range · not technical capacity',annotation_position='top left')
+        iqr = metrics.get('recent_iqr_mcm_d')
+        if iqr and all(production.numeric(value) for value in iqr):
+            fig.add_vrect(x0=iqr[0],x1=iqr[1],fillcolor=ui.BLUE,opacity=.1,line_width=0,
+                annotation_text='Recent interquartile range (IQR)',annotation_position='bottom left')
+        ui.chart_style(fig,320,unit=None)
+        # Shared timeline styling must never reinterpret numeric production rates as dates.
+        fig.update_xaxes(type='linear',tickformat=',.3~f',nticks=6,title='Production rate (mcm/d)')
+        fig.update_yaxes(type='category',categoryorder='array',categoryarray=[r[0] for r in rows],autorange='reversed')
+        fig.update_layout(hovermode='closest',showlegend=False,margin=dict(l=12,r=95,t=65,b=65))
+        difference=evaluation['proposed_output_mcm_d']-original
+        fig.add_annotation(x=0,y=1.2,xref='paper',yref='paper',xanchor='left',showarrow=False,
+            text=f'Suggested − workbook: <b>{difference:+.6f} mcm/d</b>',font=dict(color=ui.RED))
+        return fig
+    else:
+        return None
+    ui.chart_style(fig,250)
+    fig.update_xaxes(type='category',tickformat=None)
+    return fig
+
+
+def sizing_steps(field, evaluation):
+    """Expose saved inputs and the engine's existing fraction formula explicitly.
+
+    Reconstructed fractions are identified as such. The actual final control is
+    authoritative; no missing halving iterations or package allocations are inferred.
+    """
+    if not evaluation:
+        return [], None
+    rows = []
+    def add(step, value, meaning):
+        rows.append({'Step':step,'Value':value,'Meaning':meaning})
+    original = evaluation['existing_forecast_mcm_d']
+    metrics, bounds = evaluation['source_metrics'], evaluation.get('adjustment_range',{})
+    audit = field.get('candidate_diagnostics', {})
+    add('Workbook field forecast',original,'mcm/d full-month net production')
+    if production.numeric(metrics.get('anchor_mcm_d')):
+        add('Evidence centre / benchmark',metrics['anchor_mcm_d'],metrics.get('basis',metrics.get('calculation','Saved rule benchmark')))
+    rule = evaluation['rule_id']
+    manual = evaluation.get('manual_adjustment')
+    analytical = 'aggregate_boundary_change_mcm_d' in evaluation
+    starting_target = None
+    if rule == 'OBSERVED_RANGE' and production.numeric(metrics.get('anchor_mcm_d')):
+        starting_target = (original+metrics['anchor_mcm_d'])/2
+        add('Historical midpoint target',starting_target,
+            'Reconstructed existing rule: (workbook forecast + saved evidence anchor) / 2')
+    elif rule == 'MAINTENANCE_COMPARISON' and production.numeric(metrics.get('difference_mcm_d')):
+        difference = metrics['difference_mcm_d']
+        add('Deduction comparison',difference,'Effective workbook deduction minus source assumption; physical comparability unverified')
+        if not analytical:
+            starting_target = evaluation.get('feasibility',{}).get('diagnostic_target_mcm_d')
+            if production.numeric(starting_target):
+                add('Maintenance comparison target',starting_target,
+                    'Saved workbook-equivalent net target; deduction floors retained, recovery not independently verified')
+        else:
+            starting_target = original+difference
+            add('Maintenance comparison target',starting_target,
+                'Existing analytical boundary rule: net forecast + deduction difference; no executable control')
+    elif rule == 'OPERATING_FLEXIBILITY':
+        starting_target = metrics.get('target_mcm_d')
+    continuity = audit.get('configuration',{}).get('continuity_fraction')
+    if analytical and rule!='PROFILE_EXTREMUM' and production.numeric(continuity) and production.numeric(starting_target):
+        cap = original*continuity
+        add('Analytical continuity step limit',cap,
+            f'{continuity:.0%} of original field forecast; existing investigation screening rule, not technical headroom')
+        add('Continuity-screened target',original+max(-cap,min(cap,starting_target-original)),
+            'Reconstructed starting change limited to the saved continuity step before feasibility checks')
+    assessment = evaluation.get('feasibility', {})
+    for key,label in (('diagnostic_target_mcm_d','Diagnostic target'),('bounded_target_mcm_d','Constraint-bounded target')):
+        if production.numeric(assessment.get(key)):
+            add(label,assessment[key],'Field target before feasibility checks' if key=='diagnostic_target_mcm_d' else
+                'Saved target after verified feasibility bounds; historical ranges are not technical capacity')
+    if production.numeric(metrics.get('target_mcm_d')):
+        add('Modest evidence point',metrics['target_mcm_d'],'Saved conservative evidence point before the residual cap; historical rule and continuity details remain in raw evidence')
+    note = None
+    if manual and production.numeric(bounds.get('endpoint_manual_input')):
+        change = bounds['maximum_change_mcm_d'] if evaluation['field_change_mcm_d']>=0 else bounds['minimum_change_mcm_d']
+        endpoint = original+change
+        add('Evidence/control endpoint',endpoint,'mcm/d; range endpoint, not the suggested size or a verified capacity')
+        effect = bounds.get('aggregate_endpoint_change_mcm_d')
+        add('Aggregate effect at endpoint',effect,'mcm/d from the workbook-equivalent simulator; may differ from field change')
+        config, residual = audit.get('configuration',{}), audit.get('residual_mcm_d')
+        if production.numeric(effect) and effect and production.numeric(residual) and config.get('residual_fraction'):
+            budget = config['residual_fraction']*abs(residual)
+            preferred = metrics.get('target_mcm_d',endpoint) if evaluation['rule_id']=='OPERATING_FLEXIBILITY' else endpoint
+            preferred_fraction = min(1.,abs((preferred-original)/(endpoint-original))) if endpoint!=original else 0.
+            budget_fraction = budget/abs(effect)
+            fraction = min(preferred_fraction,budget_fraction)
+            add('Residual before fields',residual,'mcm/d aggregate discrepancy used for directional sizing')
+            add('Aggregate suggestion budget',budget,f"{config['residual_fraction']:.0%} × |{residual:.6f}| = {budget:.6f} mcm/d; suggestion budget, not the screening limit")
+            add('Preferred endpoint fraction',preferred_fraction,
+                f'Reconstructed: |({preferred:.6f} − {original:.6f}) / ({endpoint:.6f} − {original:.6f})|, capped at 100% = {preferred_fraction:.2%}')
+            add('Residual-budget fraction',budget_fraction,
+                f'Reconstructed: {budget:.6f} / |{effect:.6f}| = {budget_fraction:.2%}')
+            add('Initial sizing fraction',fraction,
+                f'Smaller applicable fraction: min({preferred_fraction:.2%}, {budget_fraction:.2%}) = {fraction:.2%}')
+            expected = manual['before']+(bounds['endpoint_manual_input']-manual['before'])*fraction
+            if abs(expected-manual['after'])>1e-8:
+                note = 'Final control differs from the initial fraction. The engine can conservatively halve nonlinear steps; its iteration trace is not retained.'
+        add('Original manual control',manual['before'],manual['cell'])
+        add('Final manual control',manual['after'],f"Saved simulator-checked control: {manual['before']:.6f} + ({manual['after']-manual['before']:+.6f})")
+        delta = manual['after']-manual['before']
+        is_deduction = manual['cell'] != field['cell']
+        add('Manual control change',delta,
+            'Subtracted from net output through the verified maintenance deduction' if is_deduction else
+            'Added to the original net field forecast through the verified control')
+    else:
+        note = ('Analytical boundary substitution only. No executable manual-control trace exists for this investigation.'
+            if analytical else 'No executable manual-control trace was retained; use the saved feasibility assessment for this diagnostic.')
+    add('Final suggested field forecast',evaluation['proposed_output_mcm_d'],
+        f"Saved field result: {original:.6f} + ({evaluation['field_change_mcm_d']:+.6f}) = {evaluation['proposed_output_mcm_d']:.6f} mcm/d; control response is simulator-checked")
+    add('Suggested field change',evaluation['field_change_mcm_d'],
+        f"{evaluation['proposed_output_mcm_d']:.6f} − {original:.6f} mcm/d; not assumed equal to the manual-control change")
+    historical={'Workbook field forecast','Evidence centre / benchmark','Deduction comparison'}
+    sizing={'Residual before fields','Aggregate suggestion budget','Preferred endpoint fraction','Residual-budget fraction','Initial sizing fraction'}
+    application={'Original manual control','Final manual control','Manual control change','Final suggested field forecast','Suggested field change'}
+    for row in rows:
+        row['Stage']=('1 · Historical evidence' if row['Step'] in historical else '3 · Adjustment sizing' if row['Step'] in sizing else
+            '4 · Workbook application' if row['Step'] in application else '2 · Evidence and feasible range')
+        row['Unit']='fraction' if 'fraction' in row['Step'] else 'mcm/d'
+    return sorted(rows,key=lambda row:row['Stage']), note
+
+
+def sizing_explanation(field,evaluation,steps,note):
+    """Describe retained evidence and binding fractions, without making a new proposal."""
+    if not evaluation:
+        return []
+    values={row['Step']:row['Value'] for row in steps}
+    original,suggested=evaluation['existing_forecast_mcm_d'],evaluation['proposed_output_mcm_d']
+    metrics=evaluation['source_metrics']
+    evidence=evaluation['reason_for_review']
+    if evaluation['rule_id']=='OPERATING_FLEXIBILITY' and production.numeric(metrics.get('anchor_mcm_d')):
+        evidence=(f"Historical benchmark {metrics['anchor_mcm_d']:.6f} mcm/d versus workbook {original:.6f}. "
+            'The recent IQR and trend/seasonal range support investigation although the recent median opposes this direction.'
+            if metrics.get('basis','').startswith('recent interquartile') else
+            f"Historical benchmark {metrics['anchor_mcm_d']:.6f} mcm/d versus workbook {original:.6f} supports investigating the adjustment; it does not verify operating capacity.")
+    preferred,budget=[values.get(key) for key in ('Preferred endpoint fraction','Residual-budget fraction')]
+    if note and 'Final control differs' in note:
+        limit='The saved final control differs from the initial sizing fraction. The nonlinear iteration trace is unavailable, so the binding factor cannot be isolated.'
+    elif production.numeric(preferred) and production.numeric(budget):
+        if budget<preferred-1e-10:
+            limit=(f"The residual-based budget binds: {values['Aggregate suggestion budget']:.6f} mcm/d of aggregate change "
+                f"allows {budget:.2%} of the endpoint, below the evidence-preferred {preferred:.2%}. "
+                'The small suggestion is a balancing allocation, not a production prediction from history.')
+        elif preferred<budget-1e-10:
+            label='conservative evidence point' if preferred<1-1e-10 else 'feasible evidence/control endpoint'
+            limit=f'The {label} limits the initial step ({preferred:.2%}); the residual budget allows a larger fraction ({budget:.2%}).'
+        else:
+            limit=f'The preferred and residual-budget fractions coincide at {preferred:.2%}; there is no unique binding fraction.'
+    elif 'Continuity-screened target' in values:
+        limit=(f"The analytical starting point is screened by the saved continuity limit of {values['Analytical continuity step limit']:.6f} mcm/d "
+            f"before feasibility checks (screened target {values['Continuity-screened target']:.6f}). No executable manual-control trace is available.")
+    else:
+        limit='The retained trace does not establish a unique binding sizing factor. The saved targets and feasibility assessment are shown below.'
+    feasibility=evaluation.get('feasibility',{})
+    if feasibility.get('magnitude_limited'):
+        limit+=' Verified feasibility bounds also reduce the diagnostic target to the saved bounded target.'
+    result=(f"Workbook {original:.6f} → suggested {suggested:.6f} mcm/d ({suggested-original:+.6f}). "
+        'The field result is retained from the workbook-equivalent simulation.' if evaluation.get('manual_adjustment') else
+        f'Workbook {original:.6f} → analytical suggestion {suggested:.6f} mcm/d ({suggested-original:+.6f}); investigation only.')
+    return [evidence,limit,result]

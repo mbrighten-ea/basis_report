@@ -1,0 +1,35 @@
+import json
+from pathlib import Path
+import re
+from openpyxl.utils.datetime import from_excel
+
+OUT = Path(__file__).resolve().parent
+wbs = json.loads((OUT / 'workbook-evidence.json').read_text())
+report = json.loads((OUT.parents[1] / 'outputs/basis/basis-november-final-validation-initial.json').read_text())
+for hub, item in report['hubs'].items():
+    a = item['market_assessments']['current']
+    print(hub, a['assessment_date'], [(r['contract'], r['value'], r['sid']) if r else None for r in a['observations']],
+          'difference', item['ea_minus_argus']['values'][0])
+for wb in wbs:
+    print('\nWORKBOOK', wb['file'])
+    if 'Belgian' in wb['file']:
+        print('MODEL SHEETS', [s for s in wb['sheets'] if re.search(r'ZTP|model|regres|France|French|FR |Basis|Supply sorted', s, re.I)])
+    for sheet, cells in wb['evidence'].items():
+        if sheet in ['NBP backtesting', 'ZTP backtesting', 'NBP_abs_error']:
+            print('SHEET', sheet)
+            selected = []
+            for c in cells:
+                row = int(re.search(r'\d+', c['cell'])[0])
+                col = re.sub(r'\d+', '', c['cell'])
+                if c['cell'] in ['B2','B3','B10','E10','G10','J10','Q10','C138','G138','Q138','R138','C11','D11','E13','C86','H86','K86'] or 'AVERAGE(' in str(c.get('formula')):
+                    selected.append(c)
+            print(json.dumps(selected[:25]))
+        if 'Belgian' in wb['file'] and re.search(r'ztp|regression summary|model output', sheet, re.I):
+            print('SHEET', sheet, json.dumps(cells[:24]))
+        if sheet in ['Storage excl. Rough', 'StorageM'] and 'UK' in wb['file']:
+            selected = [c for c in cells if (sheet == 'Storage excl. Rough' and re.fullmatch(r'[AJP]12[5-8]', c['cell']))
+                         or (sheet == 'StorageM' and re.fullmatch(r'[ABC]16[2-6]', c['cell']))]
+            print('STORAGE', sheet, json.dumps(selected))
+sources = json.loads((OUT / 'source-evidence.json').read_text())
+print('\nCATALOGUE', [(k, len(v.get('rows', [])), v.get('error')) for k,v in sources['catalogue'].items()])
+print('\nCHART COVERAGE', [(k,v['first'],v['last'],v['available_months']) for k,v in sources['chart_coverage'].items()])

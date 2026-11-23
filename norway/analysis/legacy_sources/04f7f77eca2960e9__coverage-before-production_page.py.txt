@@ -1,0 +1,262 @@
+"""Production, maintenance and suggestion-only field simulations."""
+import pandas as pd
+import streamlit as st
+from norway import candidates, forecast, ui, ui_session
+
+
+def maintenance(bundle, outlook):
+    st.markdown('### Maintenance forecast')
+    outlook, d, scope = ui.maintenance_controls(bundle)
+    estimate = ui.maintenance_outlook(bundle)
+    risk = estimate['new_unplanned']
+    ui.plot(ui.maintenance_outlook_chart(bundle,estimate),
+        'Reported maintenance, known future schedule and an incremental unplanned capacity allowance')
+    a,b,c = st.columns(3)
+    schedule = estimate['scheduled_remaining_capacity_mcm_d']
+    a.metric('Known schedule', f'{schedule:.2f}' if schedule is not None else 'Unavailable')
+    value = risk['central_remaining_mcm_d']
+    b.metric('New unplanned capacity',f'{value:.2f}' if value is not None else 'Unresolved')
+    reconciliation=ui.production_outlook(bundle)
+    effect=reconciliation['maintenance_production_assumption']
+    volume=sum(loss['lost_volume_mcm'] for loss in reconciliation['scenario_outlook']['incremental_loss_transformations'])
+    c.metric('Effective production loss',f"{volume/d['remaining_days']:.2f}" if d['remaining_days'] and effect['assumed_production_loss_remaining_mcm_d'] is not None else 'Unresolved' if d['remaining_days'] else '0.00')
+    st.caption('mcm/d over remaining days · first two figures are unavailable capacity')
+    st.caption(ui.maintenance_label(bundle))
+    if st.button('Adjust assumption'):
+        st.session_state['open_maintenance_adjustments']=True
+        st.switch_page(str(ui.ROOT/'norway/maintenance_page.py'))
+
+
+def set_rate(outlook, key, diagnostics, daily, capacity_forecast=None):
+    inputs = dict(outlook['forecast_inputs'])
+    for name in ('remaining_daily_net_production_mcm_d', 'normal_remaining_rate_mcm_d', 'embedded_daily_production_loss_mcm_d', 'remaining_rate_range_mcm_d'):
+        inputs.pop(name, None)
+    inputs.update(remaining_net_rate_mcm_d=st.session_state[key],
+        basis='Analyst remaining net operating-rate scenario; relative to observed MTD production. Changes and event overlap require analyst confirmation.')
+    try:
+        if capacity_forecast is not None:
+            forecast.practical_reconciliation(diagnostics,daily,inputs,capacity_forecast,outlook)
+        else:
+            forecast.loss_sensitivity(diagnostics, daily, inputs, outlook.get('additional_loss_mcm_d', 0.), outlook.get('scheduled_loss_mcm_d', 0.))
+    except (ValueError, TypeError) as exc:
+        outlook['input_error'] = 'Operating rate not applied: ' + str(exc)
+        return
+    outlook['forecast_inputs'] = inputs
+    outlook.pop('input_error', None)
+    st.session_state.pop('prepared_bundle', None)
+
+
+def reset(model, outlook):
+    model.update(pending_changes=[], fields={}, field=None, suggestion='No change', loaded_suggestion='No change', simulation={})
+    standard=outlook['maintenance_standard']
+    outlook.update(**standard['controls'],forecast_inputs={},show_scenario=False,maintenance_mode='standard')
+    outlook.pop('forecast_json', None)
+    outlook.pop('input_error', None)
+    model.pop('saved_notice', None)
+    st.session_state['_production_suggestion'] = 'No change'
+    st.session_state['_selected_field'] = None
+    for key in list(st.session_state):
+        if key.startswith(('_field_', '_operating_', '_loss_', '_scheduled_loss_', '_show_daily_', '_maintenance_share_', '_use_maintenance_share_', '_impact_')):
+            del st.session_state[key]
+    st.session_state.pop('prepared_bundle', None)
+
+
+def candidate_rows(suggestions):
+    rows, seen = [], set()
+    for scenario in suggestions:
+        for field in scenario.get('field_evaluations', []):
+            if field['column'] not in seen:
+                seen.add(field['column'])
+                rows.append({'Field': field['field'].title(), 'Existing forecast': field['existing_forecast_mcm_d'],
+                    'Revised assumption': field['proposed_output_mcm_d'], 'Suggested change': field['field_change_mcm_d'],
+                    'Reason for review': field['reason_for_review']})
+    return rows
+
+
+def field_detail(bundle, books, field, model, reason, expectation):
+    diagnostic, deduction = field['profile_diagnostics'], field.get('maintenance')
+    st.markdown('#### ' + field['field'].title())
+    chart, editor = st.columns([.55, .45])
+    end = pd.Timestamp(bundle['reporting_month'])
+    history = [r for r in diagnostic['history'] if end - pd.DateOffset(months=23) <= pd.Timestamp(r['month']) <= end + pd.DateOffset(months=3)]
+    supported = 'sensitivity_mcm_d_per_unit' in field or bool(deduction and deduction['verified'] and deduction['manual_driver_supported'])
+    proposed = None
+    with editor:
+        st.markdown(reason)
+        if supported:
+            initial = field['manual_component_mcm_d'] if 'sensitivity_mcm_d_per_unit' in field else deduction['manual_offset_mcm_d']
+            driver = field['cell'] if 'sensitivity_mcm_d_per_unit' in field else deduction['deduction_cell']
+            change = next((c for c in model.get('pending_changes', []) if c['cell'] == driver), None)
+            # Field input is additive to field output. Aggregate sensitivity is
+            # separately simulated and can differ from one.
+            slope = 1. if 'sensitivity_mcm_d_per_unit' in field else -1.
+            model['fields'].setdefault(field['column'], field['cached_mcm_d'] + ((change['after'] - initial) * slope if change else 0))
+            target = ui.number('Hypothetical field forecast (mcm/d)', model['fields'], field['column'],
+                '_field_' + field['column'] + bundle['registration_id'] + bundle['reporting_month'], min_value=0.)
+            changes = [c for c in model.get('pending_changes', []) if c['cell'] != driver]
+            after = initial + (target - field['cached_mcm_d']) / slope
+            if slope == -1. and deduction:
+                if target > deduction['gross_mcm_d']:
+                    st.caption('Requested output exceeds the cached gross operating forecast.')
+                after = initial + deduction['gross_mcm_d'] - target - deduction['effective_deduction_mcm_d']
+            if after != initial:
+                changes.append({'cell': driver, 'after': after})
+            try:
+                proposed = candidates.simulate(books['production'], bundle['validation']['production_row'], changes,
+                    bundle['production']['field_registry'], bundle['maintenance']['field_maintenance'])
+                if abs(proposed['predicted_cells'].get(field['cell'], field['cached_mcm_d']) - target) > 1e-8:
+                    raise ValueError('Requested field output is outside the verified manual adjustment path')
+                proposed.update(label=field['field'].title() + ' / selected assumptions', evidence_notes=reason)
+                a, b = st.columns(2)
+                a.metric('Current field forecast', f"{field['cached_mcm_d']:.2f}")
+                b.metric('Proposed field forecast', f'{target:.2f}')
+                a.metric('Field change', f"{target - field['cached_mcm_d']:+.2f}")
+                b.metric('Combined forecast change', f"{proposed['gassco_change_mcm_d']:+.2f}")
+                a.metric('Revised total forecast', f"{proposed['gassco_mcm_d']:.2f}")
+                residual = expectation['expected_month_end_mcm_d']
+                b.metric('Unexplained residual', f"{residual - proposed['gassco_mcm_d']:+.2f}" if residual is not None else 'Unavailable')
+            except (ValueError, TypeError) as exc:
+                st.error(str(exc))
+                proposed = None
+        else:
+            st.caption('No verified manual sensitivity for this field.')
+        events = field.get('operational_evidence', {}).get('matching_events', [])
+        if events:
+            st.markdown('**Constraints:** ' + '; '.join(e['asset'] + ' through ' + e['end_inclusive'][5:] for e in events[:3]) + '. Capacity effects and workbook overlap need verification.')
+        elif deduction:
+            st.caption(f"Workbook maintenance deduction {deduction['effective_deduction_mcm_d']:.2f} mcm/d. Shared-facility headroom remains unverified.")
+        elif field.get('operational_evidence', {}).get('routing_evidence'):
+            routing = field['operational_evidence']['routing_evidence']
+            st.caption('Shared infrastructure: ' + ', '.join(routing['assets']) + '. Current headroom and net production effects remain unverified.')
+        else:
+            st.caption('No matched event proves availability; shared-facility headroom and current deliverability require review.')
+    with chart:
+        target_value = proposed['predicted_cells'].get(field['cell'], field['cached_mcm_d']) if proposed is not None else None
+        ui.plot(ui.field_chart(history, bundle['reporting_month'], target_value),
+            'Confirmed field history and continuous monthly workbook and proposed forecasts')
+        st.caption('Actual observations through ' + str(diagnostic['observation_boundary']['latest_confirmed_source_month']) +
+            '. Simulation changes the review month only; later forecast points are held at workbook values, not recalculated.')
+    if proposed is not None:
+        rows = ui.manual_input_rows(proposed, bundle['production']['field_registry'], bundle['maintenance']['field_maintenance'])
+        if not any(r['Excel cell'] == driver for r in rows):
+            rows.append({'Field': field['field'].title(), 'Excel cell': driver,
+                'Current manual input': initial, 'Proposed manual input': after})
+        st.table(pd.DataFrame(rows).style.format({'Current manual input': '{:.2f}', 'Proposed manual input': '{:.2f}'}),
+            hide_index=True, alt='Exact formula-preserving manual Excel input comparison')
+    return proposed
+
+
+def main():
+    st.header('Production')
+    state, bundle, books = ui.context()
+    p, d = bundle['production'], bundle['production']['diagnostics']
+    model, outlook = ui.draft(bundle), ui.forecast_draft(bundle)
+    st.markdown('### Current production position')
+    for column, label, value in zip(st.columns(3), ('Workbook forecast', 'Actual MTD production', 'Observed discrepancy'),
+            (d['forecast_mcm_d'], d['actual_mtd_mcm_d'], d['observed_discrepancy_mcm_d'])):
+        column.metric(label, (f'{value:+.2f}' if label == 'Observed discrepancy' else f'{value:.2f}') + ' mcm/d')
+    panels, bridge_panel, controls_panel = st.container(), st.container(), st.container()
+    with panels:
+        left, right = st.columns([.55, .45], gap='medium')
+        with left, st.container(border=True, height='stretch', key='production_outlook_panel'):
+            st.markdown('### Production outlook')
+            chart_slot, stats_slot = st.empty(), st.container(key='month_end_projection')
+            st.caption('The required rate is a benchmark. The month-end calculation includes the selected maintenance-risk allowance.')
+        with right, st.container(border=True, height='stretch', key='maintenance_outlook_panel'):
+            maintenance(bundle, outlook)
+    try:
+        expectation = ui.production_outlook(bundle)['scenario_outlook']
+    except (ValueError, TypeError) as exc:
+        st.error(str(exc))
+        return
+    suggestions = [s for s in candidates.generate(books['production'], bundle['validation']['production_row'], d,
+        p['field_registry'], bundle['maintenance'], expectation,
+        snapshot_available_at=bundle['sources']['production'].get('registered_at')) if s.get('changes') or s.get('review_only')]
+    with controls_panel:
+        st.markdown('### Field adjustment candidates')
+        rows = candidate_rows(suggestions)
+        with st.container(key='candidate_table'):
+            frame = pd.DataFrame(rows[:8])
+            if not frame.empty:
+                st.table(frame.style.format({name: '{:.2f}' for name in frame.select_dtypes('number').columns}),
+                    hide_index=True, alt='Ranked field assumptions with production effects and practical reasons')
+            else:
+                st.caption('No supported field changes at these assumptions. No change remains available.')
+        lookup = {s['label']: s for s in suggestions if s.get('changes') and s.get('scenario_available', True)}
+        choices = ['No change'] + list(lookup)
+        model.setdefault('suggestion', 'No change')
+        if model['suggestion'] not in choices:
+            model['suggestion'] = 'No change'
+        if st.session_state.get('_production_suggestion') not in choices:
+            st.session_state['_production_suggestion'] = model['suggestion']
+        a, b = st.columns(2)
+        selected = a.selectbox('Assumption to test', choices, key='_production_suggestion',
+            on_change=ui.remember, args=(model, 'suggestion', '_production_suggestion'))
+        fields = [f for f in p['field_registry'] if f.get('candidate_diagnostics', {}).get('eligible')]
+        with st.expander('How candidates are selected'):
+            st.caption('Forecast concerns are identified separately from operating feasibility. Uncertain restrictions keep candidates conditional; verified binding limits reduce or prevent an adjustment. Profile and maintenance investigations rank first, followed by historical flexibility. The analyst chooses what to simulate.')
+            st.caption(f"{len(p['field_registry'])} field components evaluated; {len(fields)} have supported inputs. Inspect field includes the wider eligible universe. Monthly changes do not verify remaining-day field deliverability.")
+        names = [f['field'].title() for f in fields]
+        if selected != model.get('loaded_suggestion', 'No change'):
+            model['pending_changes'] = [{'cell': c['cell'], 'after': c['after']} for c in lookup.get(selected, {}).get('changes', [])]
+            model['fields'], model['loaded_suggestion'] = {}, selected
+            for key in list(st.session_state):
+                if key.startswith('_field_'):
+                    del st.session_state[key]
+            if selected in lookup:
+                model['field'] = lookup[selected]['field_evaluations'][0]['field'].title()
+                st.session_state['_selected_field'] = model['field']
+        if '_selected_field' not in st.session_state:
+            st.session_state['_selected_field'] = model['field'] if model['field'] in names else None
+        field_name = b.selectbox('Inspect field', names, index=None, placeholder='Select a field', key='_selected_field',
+            on_change=ui.remember, args=(model, 'field', '_selected_field'))
+        proposed = lookup.get(selected)
+        if field_name:
+            field = fields[names.index(field_name)]
+            matching = next((s for s in suggestions if any(f['column'] == field['column'] for f in s['field_evaluations'])), None)
+            reason = next((f['reason_for_review'] for f in matching['field_evaluations'] if f['column'] == field['column']), '') if matching else 'Test a manual assumption against history and operating constraints.'
+            proposed = field_detail(bundle, books, field, model, reason, expectation)
+            if proposed is not None and selected in lookup:
+                proposed['starting_candidate'] = {'label': selected, 'evidence': lookup[selected].get('evidence'),
+                    'interpretation': 'Starting assumptions only; edited magnitudes are analyst scenarios'}
+        if proposed is None and selected == 'No change' and not field_name:
+            proposed = {'kind': 'no-change', 'changes': [], 'gassco_change_mcm_d': 0., 'gassco_mcm_d': d['forecast_mcm_d'], 'label': 'No change'}
+        a, b, c, status = st.columns([1.4, 1, .8, 4])
+        if a.button('Apply to simulation', disabled=proposed is None):
+            model['simulation'] = proposed
+            model['pending_changes'] = [{'cell': c['cell'], 'after': c['after']} for c in proposed.get('changes', [])]
+            st.session_state.pop('prepared_bundle', None)
+            st.rerun()
+        simulation = model.get('simulation') or {'kind': 'no-change', 'changes': [], 'gassco_change_mcm_d': 0.,
+            'gassco_mcm_d': d['forecast_mcm_d'], 'label': 'No change'}
+        if b.button('Save draft'):
+            saved = ui_session.save_scenario(state, bundle, {**simulation, 'forecast_assumptions': expectation['inputs']['assumptions'], 'maintenance_scenario': ui.maintenance_snapshot(bundle)}, simulation.get('label', 'Production assumptions'))
+            model['saved_notice'] = f"Draft {saved[:8]} saved in Reviews for {bundle['reporting_month']}: total forecast {simulation['gassco_mcm_d']:.2f} mcm/d ({simulation['gassco_change_mcm_d']:+.2f}). Not applied to Excel or published."
+        c.button('Reset', on_click=reset, args=(model, outlook))
+        status.markdown(f"Simulated workbook: **{simulation['gassco_mcm_d']:.2f} mcm/d** · change **{simulation['gassco_change_mcm_d']:+.2f}**. Apply updates this simulation; Save draft stores it in Reviews.")
+        if model.get('saved_notice'):
+            st.success(model['saved_notice'])
+    bridge = ui.production_outlook(bundle)
+    with bridge_panel:
+        st.markdown('### Forecast discrepancy bridge')
+        if bridge['complete']:
+            ui.plot(ui.bridge_chart(bridge), 'Observed difference to projected month-end difference, proposed field changes and unexplained residual')
+            st.caption('Full-month mcm/d. Maintenance reduction uses selected gas-loss assumptions; capacity alone is never deducted.')
+            with st.container(key='final_residual'):
+                st.markdown(f"**Final unexplained residual: {bridge['unexplained_residual_mcm_d']:+.2f} mcm/d** · "
+                    f"conditional month end {bridge['scenario_outlook']['expected_month_end_mcm_d']:.2f} vs simulated forecast {bridge['simulated_workbook_forecast_mcm_d']:.2f}.")
+        else:
+            st.caption('Incomplete daily observations: month-end reconciliation unavailable.')
+    with chart_slot:
+        ui.plot(ui.production_chart(p['daily_comparison'], expectation, d['forecast_mcm_d'], p.get('independent_forecast')),
+            'Observed daily production, required remaining rate and original monthly workbook forecast')
+    with stats_slot:
+        a, b = st.columns(2)
+        value = expectation['required_remaining_rate_mcm_d']
+        a.metric('Required remaining rate', f'{value:.2f}' if value is not None else 'Unavailable')
+        value = expectation['expected_month_end_mcm_d']
+        b.metric('Conditional month end', f'{value:.2f}' if value is not None else 'Incomplete')
+
+
+if __name__ == '__main__':
+    main()

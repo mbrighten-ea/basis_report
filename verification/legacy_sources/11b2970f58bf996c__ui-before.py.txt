@@ -1,0 +1,151 @@
+"""Small shared presentation helpers and the Settings dialog."""
+from datetime import date, datetime
+import json
+from pathlib import Path
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+from . import history, ui_session
+from .workbooks import ROOT
+
+DESTINATIONS = {'DK_PL': 'Denmark / Poland', 'UK': 'UK', 'FR_BE': 'France / Belgium', 'NL_DE': 'Netherlands / Germany'}
+
+
+def context():
+    state, bundle, books = st.session_state['_review_context']
+    if bundle is None:
+        st.caption('Register workbooks in Settings to begin.')
+        st.stop()
+    return state, bundle, books
+
+
+def draft(bundle):
+    scope = bundle['registration_id'] + ':' + bundle['reporting_month']
+    return st.session_state.setdefault('scenario_drafts', {}).setdefault(scope, {
+        'flows': dict(bundle['flows']['baseline']['controls']), 'fields': {}, 'field': None,
+        'provisional': False, 'supply': bundle['flows']['baseline']['total_supply']})
+
+
+def remember(model, name, widget):
+    model[name] = st.session_state[widget]
+
+
+def number(label, model, name, key, **kwargs):
+    # Separate durable draft values from widget keys that Streamlit removes on page changes.
+    if key not in st.session_state:
+        st.session_state[key] = float(model[name])
+    return st.number_input(label, key=key, format='%.2f', on_change=remember,
+                           args=(model, name, key), **kwargs)
+
+
+def table(rows, height=None, **kwargs):
+    frame = rows if isinstance(rows, pd.DataFrame) else pd.DataFrame(rows)
+    columns = {c: st.column_config.NumberColumn(format='%d' if c == 'Rank' else '%.2f') for c in frame.select_dtypes(include='number').columns}
+    return st.dataframe(frame, hide_index=True, width='stretch', height=height or 'auto',
+                        row_height=28, column_config=columns, **kwargs)
+
+
+def line_chart(rows, x, series, height=180):
+    frame = pd.DataFrame(rows)
+    fig = go.Figure()
+    if not frame.empty and x in frame:
+        frame[x] = pd.to_datetime(frame[x], errors='coerce')
+        frame = frame.dropna(subset=[x]).sort_values(x)
+        for column, label, color in series:
+            if column in frame:
+                values = pd.to_numeric(frame[column], errors='coerce')
+                if values.notna().any():
+                    fig.add_trace(go.Scatter(x=frame[x], y=values, name=label,
+                        mode='lines+markers' if len(frame) < 3 else 'lines',
+                        line=dict(color=color, width=1.6), marker=dict(size=4), connectgaps=False))
+    fig.update_layout(height=height, margin=dict(l=0, r=5, t=15, b=5), template='plotly_white',
+        yaxis_title='mcm/d', legend=dict(orientation='h', y=1.25, font=dict(size=11)),
+        font=dict(color='#1b3348', size=11), xaxis=dict(type='date', tickformat='%d %b', nticks=5))
+    fig.update_layout(plot_bgcolor='white', paper_bgcolor='white')
+    fig.update_yaxes(gridcolor='#edf1f4')
+    return fig
+
+
+def notify(message):
+    st.session_state['review_notice'] = message
+
+
+def close_settings():
+    st.session_state['settings_open'] = False
+
+
+@st.dialog('Settings', width='large', on_dismiss=close_settings)
+def settings(state, bundle):
+    month = bundle['reporting_month'] if bundle else date.today().strftime('%Y-%m')
+    as_of = date.fromisoformat(bundle['requested_as_of']) if bundle else date.today()
+    st.caption('Local snapshots and read-only external requests. Excel is never launched or changed.')
+    with st.form('period_settings'):
+        left, right = st.columns(2)
+        month = left.text_input('Reporting month', month)
+        as_of = right.date_input('Review as-of date', as_of)
+        apply_period = st.form_submit_button('Apply reporting period')
+    if apply_period:
+        try:
+            st.session_state['review_bundle'] = ui_session.change_period(state, bundle, month, as_of.isoformat())
+            notify('Reporting period updated using snapshots only.')
+            close_settings()
+            st.rerun()
+        except (ValueError, OSError, TypeError) as exc:
+            st.error(str(exc))
+    with st.expander('Workbook snapshots', expanded=bundle is None):
+        with st.form('snapshot_settings'):
+            production_path = st.text_input('Production workbook', str(ROOT / 'excel_files/Norwegian production model MB_COPY.xlsx'))
+            flows_path = st.text_input('Flows workbook', str(ROOT / 'excel_files/Norwegian flows model MB_COPY.xlsx'))
+            register = st.form_submit_button('Register new workbook snapshot')
+        if register:
+            try:
+                st.session_state['review_bundle'] = ui_session.register_inputs(state, Path(production_path), Path(flows_path), month, as_of.isoformat())
+                notify('Snapshot registered; original workbook hashes checked unchanged.')
+                close_settings()
+                st.rerun()
+            except (ValueError, OSError, TypeError) as exc:
+                st.error(str(exc))
+    st.markdown('**External data**')
+    st.caption('Shooju maintenance, historical as-of revisions, production publication, catalogue metadata and delivery-month forwards. All requests are reads; successful results are cached locally.')
+    if st.button('Update external data', disabled=bundle is None):
+        try:
+            st.session_state['review_bundle'] = ui_session.update_external(state, bundle)
+            notify('External read completed. Unavailable inputs remain flagged in the source diagnostics.')
+            close_settings()
+            st.rerun()
+        except (ValueError, OSError, TypeError) as exc:
+            st.error(str(exc))
+    if bundle:
+        st.caption('Analysis generated ' + datetime.fromisoformat(bundle['generated_at']).strftime('%d %b %Y %H:%M UTC'))
+        with st.expander('Source times, cache policies and identifiers'):
+            st.json({'configuration': bundle['configuration'], 'sources': bundle['sources'],
+                'source_freshness': bundle['source_freshness'], 'maintenance_sources': bundle['maintenance']['sources'],
+                'retrievals': bundle['maintenance']['retrieval_evidence'], 'prices': bundle['prices'], 'sid_lineage': bundle['sid_lineage']})
+        with st.expander('Formula dependencies and validation'):
+            st.json({'validation': bundle['validation'], 'warnings': bundle['warnings'],
+                'fields': bundle['production']['field_registry'], 'maintenance': bundle['maintenance'],
+                'flow_constraints': bundle['flows']['maintenance_constraints'], 'code_version': bundle['code_version']})
+        with st.expander('Production policy'):
+            policy = bundle['production']['diagnostics']['policy']
+            st.caption('Approved' if policy['approved'] else 'Provisional; analyst approval not recorded')
+            with st.form('policy_settings'):
+                columns = st.columns(3)
+                trigger = columns[0].number_input('Review trigger (mcm/d)', min_value=.1, value=float(policy['threshold_mcm_d']), format='%.2f')
+                lower = columns[1].number_input('Residual minimum (mcm/d)', min_value=0., value=float(policy['residual_mcm_d'][0]), format='%.2f')
+                upper = columns[2].number_input('Residual maximum (mcm/d)', min_value=0., value=float(policy['residual_mcm_d'][1]), format='%.2f')
+                reason = st.text_input('Policy approval reason')
+                approved = st.form_submit_button('Approve policy settings')
+            if approved:
+                try:
+                    history.approve_policy(state, trigger, lower, upper, reason)
+                    st.session_state['review_bundle'] = ui_session.change_period(state, bundle, bundle['reporting_month'], bundle['requested_as_of'])
+                    notify('Policy approval recorded; workbook-only analysis updated.')
+                    close_settings()
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+        with st.expander('Supplementary volume equivalents'):
+            d = bundle['production']['diagnostics']
+            st.write(f"Actual minus forecast: {-d['full_month_equivalent_deviation_bcm']:+.4f} bcm for this month; {-d['annualised_deviation_bcm']:+.4f} bcm/year at a constant rate.")

@@ -1,0 +1,358 @@
+"""Reproducible field proposals using verified workbook-equivalent arithmetic."""
+
+from . import candidate_rules as rules
+from datetime import date
+
+from . import maintenance, production, profiles
+from .formulas import evaluate, tree, Unverified
+from .workbooks import cell
+
+
+def simulate(book, row, changes, fields=None, deductions=None):
+    fields = fields if fields is not None else production.registry(book, row)
+    deductions = deductions if deductions is not None else []
+    baseline = production.aggregate_check(book, row)
+    if not baseline['verified']:
+        raise Unverified('Production baseline aggregate path does not reconcile')
+    overrides, inputs, predicted = {}, [], {}
+    for change in changes:
+        reference, value = change['cell'], change['after']
+        if reference in {x['cell'] for x in inputs} or not production.numeric(value):
+            raise ValueError('Duplicate or invalid scenario driver')
+        field = next((f for f in fields if f['cell'] == reference), None)
+        deduction = next((f for f in deductions if f['deduction_cell'] == reference), None)
+        if field and 'sensitivity_mcm_d_per_unit' in field:
+            one = production.simulate(book, row, field['column'], value, fields)
+            address = f'{field["column"]}{row}'
+            if address in overrides:
+                raise ValueError('Overlapping field and maintenance changes')
+            overrides[address] = one['field_mcm_d']
+            inputs.extend(one['changes'])
+        elif deduction and deduction['verified'] and deduction['manual_driver_supported']:
+            if sum(d['deduction_cell'] == reference for d in deductions) != 1:
+                raise Unverified('Shared maintenance driver requires a verified joint field mapping')
+            address = reference.rsplit('!', 1)[1]
+            old = deduction['deduction_formula']
+            before, suffix = maintenance.manual_component(old)
+            formula = old[:suffix.start()] + f'{value:+.15g}'
+            effective, _ = maintenance.model_value(book, address, row, formula)
+            if effective < 0:
+                raise ValueError('Negative maintenance deduction')
+            net_address = deduction['net_cell'].rsplit('!', 1)[1]
+            if net_address in overrides:
+                raise ValueError('Overlapping field and maintenance changes')
+            overrides[net_address] = evaluate(tree(deduction['net_formula']),
+                lambda sn, a: effective if sn == production.SHEET and a == address else cell(book, sn, a), production.SHEET)
+            predicted[reference] = effective
+            inputs.append({'cell': reference, 'before': before, 'after': value,
+                           'before_formula': old, 'after_formula': formula})
+        else:
+            raise Unverified('Unsupported production driver; investigate before quantification')
+    after = production.downstream(book, row, overrides)
+    predicted.update({f'{production.SHEET}!{a}': v for a, v in {**after, **overrides}.items()})
+    return {'kind': 'production', 'changes': inputs, 'predicted_cells': predicted,
+        'gassco_mcm_d': after[f'HN{row}'], 'gassco_change_mcm_d': after[f'HN{row}'] - baseline['recalculated'][f'HN{row}'],
+        'verification': 'conditional current-month driver, field and downstream arithmetic verified; source/calibration caches frozen',
+        'operational_feasibility': 'requires analyst investigation; no independently confirmed remaining-month deliverability',
+        'status': 'proposed', 'applied': False, 'published': False}
+
+
+def _label(field, rule, stage):
+    return field['field'] + (' balancing assumption' if stage == 2 else ' maintenance assumption' if rule == 'MAINTENANCE_COMPARISON'
+                            else ' – ' + ('Adjacent-profile interpolation' if rule == 'PROFILE_EXTREMUM' else 'Observed operating range'))
+
+
+def _contradicted_review(field, rule, metrics, assessment, stage, month, baseline):
+    """Retain a diagnostic in the table without offering contradicted input changes."""
+    text = rules.reason(rule, month, metrics, assessment)
+    evaluation = {'field': field['field'], 'column': field['column'],
+        'existing_forecast_mcm_d': field['cached_mcm_d'], 'proposed_output_mcm_d': field['cached_mcm_d'],
+        'field_change_mcm_d': 0., 'reason_for_review': text, 'rule_id': rule, 'source_metrics': metrics,
+        'feasibility': assessment, 'adjustment_outcome': assessment['outcome'],
+        'adjustment_range': {'minimum_change_mcm_d': 0., 'maximum_change_mcm_d': 0.,
+                             'diagnostic_target_mcm_d': assessment['diagnostic_target_mcm_d']}}
+    return {'kind': 'production', 'label': _label(field, rule, stage), 'priority': stage, 'rule_id': rule,
+        'review_only': True, 'scenario_available': False, 'changes': [], 'field_evaluations': [evaluation],
+        'gassco_mcm_d': baseline, 'gassco_change_mcm_d': 0., 'adjustment_outcome': assessment['outcome'],
+        'evidence': {'anchor': text, 'rule_id': rule, 'metrics': metrics, 'feasibility': assessment},
+        'suggestion_only': True, 'applied': False, 'published': False,
+        'recommendation_tier': 'diagnostic retained; verified constraint contradicts adjustment'}
+
+
+def generate(book, row, diagnostics, fields, evidence, outlook=None, config=None, snapshot_available_at=None):
+    """Evaluate every discovered field, rank corrections then conditional balancing.
+
+    Mutates only each registry record's candidate_diagnostics. Source books,
+    snapshots, analyst selections and persisted scenarios are never changed.
+    """
+    cfg = rules.settings(config)
+    result = [{'kind': 'no-change', **diagnostics['no_change']}]
+    deductions = evidence.get('field_maintenance', [])
+    month = cell(book, production.SHEET, f'E{row}')[:7]
+    as_of = diagnostics.get('review_as_of', diagnostics['data_as_of'])
+    residual = outlook.get('difference_from_workbook_mcm_d') if outlook else None
+    # No maintenance-conditioned expectation means there is no directional basis.
+    # Preserve investigations, without issuing an opposing/ungrounded proposal.
+    baseline_ok = production.aggregate_check(book, row)['verified']
+    owners = {f['cell']: f['column'] for f in fields}
+    owners.update({d['deduction_cell']: d['column'] for d in deductions})
+    candidates = []
+    for field in fields:
+        deduction = next((d for d in deductions if d['column'] == field['column']), None)
+        d = field.get('profile_diagnostics')
+        if not d or d.get('observation_boundary', {}).get('review_as_of') != as_of:
+            d = profiles.inspect(book, row, field, as_of)
+        events = field.get('operational_evidence') or maintenance.field_events(
+            {**evidence, 'events': evidence.get('events', {'available': False, 'data': None})}, field['field'], as_of)
+        events = rules.current_constraints(events, month, as_of)
+        safe_field = bool(field.get('sensitivity_mcm_d_per_unit') and field.get('affects_gassco')
+                          and field.get('independent_accounting', True))
+        safe_maintenance = bool(deduction and deduction['verified'] and deduction['manual_driver_supported']
+                                and sum(d['deduction_cell'] == deduction['deduction_cell'] for d in deductions) == 1
+                                and field.get('independent_accounting', True))
+        audit = {'version': rules.VERSION, 'configuration': cfg, 'month': month,
+                 'as_of': as_of, 'residual_mcm_d': residual,
+                 'eligible': baseline_ok and (safe_field or safe_maintenance),
+                 'exclusions': [], 'tests': [], 'proposals': [], 'selected': False,
+                 'observation_boundary': d['observation_boundary']}
+        field['candidate_diagnostics'] = audit
+        if not audit['eligible']:
+            audit['exclusions'] = field.get('exclusions', []) + ['No independent reconciled field or maintenance manual input']
+        vintage = snapshot_available_at or book.get('candidate_snapshot_available_at')
+        if vintage and as_of < vintage[:10]:
+            audit['exclusions'].append('Registered snapshot did not exist at review cutoff; no historical-vintage proposal')
+            audit['eligible'] = False
+        ptest = rules.profile(book, row, field, d, deduction, cfg)
+        if ptest:
+            audit['tests'].append(ptest)
+        op = rules.operating(d, month, cfg)
+        audit['operating_range'] = op
+        raw = []
+        if safe_field and ptest and ptest['triggered']:
+            raw.append(('PROFILE_EXTREMUM', ptest['anchor_mcm_d'], field['cell'], 1, ptest))
+        if safe_maintenance:
+            difference = deduction['source_model_difference_mcm_d']
+            source = deduction['source_assumption_mcm_d']
+            compatible = (production.numeric(source) and source >= 0 and production.numeric(difference)
+                          and bool(deduction['source_cell']) and bool(deduction.get('source_sid')))
+            metric = {'rule_id': 'MAINTENANCE_COMPARISON', 'triggered': compatible and abs(difference) >= cfg['minimum_effect_mcm_d'],
+                'difference_mcm_d': difference, 'source_mcm_d': source,
+                'effective_mcm_d': deduction['effective_deduction_mcm_d'], 'source_cell': deduction['source_cell'],
+                'period': month, 'unit': 'mcm/d', 'sign': 'positive unavailable-capacity rate; model minus source',
+                'definition_compatibility': 'Source-linked monthly unavailable capacity and calibrated model deduction; not verified lost production',
+                'physical_comparability_verified': False,
+                'calculation': 'effective deduction - same-period source-linked workbook assumption',
+                'limitation': 'Calibration and manual offsets may be justified; investigate, not a confirmed error'}
+            audit['tests'].append(metric)
+            if metric['triggered']:
+                raw.append(('MAINTENANCE_COMPARISON', deduction['manual_offset_mcm_d'] - difference,
+                            deduction['deduction_cell'], 1, metric))
+        if safe_field and op.get('usable'):
+            current = field['cached_mcm_d']
+            # Explicit current maintenance is removed from the historical operating anchor.
+            loss = deduction['effective_deduction_mcm_d'] if deduction and deduction['verified'] else 0.
+            lower, upper = max(0., op['lower_mcm_d'] - loss), max(0., op['upper_mcm_d'] - loss)
+            metric = {'rule_id': 'OBSERVED_RANGE', 'triggered': current < lower or current > upper,
+                      'current_mcm_d': current, 'lower_mcm_d': lower, 'upper_mcm_d': upper,
+                      'anchor_mcm_d': max(0., op['anchor_mcm_d'] - loss),
+                      'calculation': op['calculation'], 'observation_boundary': d['observation_boundary']}
+            audit['tests'].append(metric)
+            # Untimestamped source caches support conditional flexibility, not a
+            # verified historical operating-performance correction.
+            if metric['triggered'] and op['publication_verified']:
+                raw.append(('OBSERVED_RANGE', (current + metric['anchor_mcm_d']) / 2, field['cell'], 1, metric))
+            balance = rules.balancing(field, d, op, cfg)
+            if balance:
+                raw.append(('OPERATING_FLEXIBILITY', balance['target_mcm_d'], field['cell'], 2, balance))
+                audit['tests'].append({**balance, 'triggered': balance['target_mcm_d'] != current})
+        audit['review_candidate'] = any(t.get('triggered') for t in audit['tests'])
+        for rule, target, driver, stage, metric in raw:
+            proposal = {'rule_id': rule, 'stage': stage, 'metrics': metric, 'status': 'investigation'}
+            audit['proposals'].append(proposal)
+            if not audit['eligible'] or not production.numeric(residual) or not residual or not diagnostics['remaining_days'] or as_of[:7] != month or date.fromisoformat(as_of).day >= diagnostics['days_in_month']:
+                proposal['excluded_reason'] = 'No eligible remaining-month directional residual'
+                continue
+            before = field['manual_component_mcm_d'] if driver == field['cell'] else deduction['manual_offset_mcm_d']
+            desired = before + target - field['cached_mcm_d'] if driver == field['cell'] else target
+            try:
+                unconstrained = simulate(book, row, [{'cell': driver, 'after': desired}], fields, deductions)
+                if unconstrained['gassco_change_mcm_d'] * residual <= 0:
+                    proposal['excluded_reason'] = 'Calculated aggregate effect opposes residual or is zero'
+                    continue
+                assessment = rules.feasibility(field, events, unconstrained['predicted_cells'][field['cell']], month, as_of)
+                assessment['diagnostic_aggregate_change_mcm_d'] = unconstrained['gassco_change_mcm_d']
+                proposal['feasibility'] = assessment
+                if not assessment['scenario_available']:
+                    proposal['status'] = 'Adjustment contradicted'
+                    candidates.append(_contradicted_review(field, rule, metric, assessment, stage, month, diagnostics['forecast_mcm_d']))
+                    continue
+                if driver == field['cell']:
+                    desired = before + assessment['bounded_target_mcm_d'] - field['cached_mcm_d']
+                elif assessment['magnitude_limited']:
+                    desired = before + deduction['gross_mcm_d'] - assessment['bounded_target_mcm_d'] - deduction['effective_deduction_mcm_d']
+                endpoint = simulate(book, row, [{'cell': driver, 'after': desired}], fields, deductions)
+                effect = endpoint['gassco_change_mcm_d']
+                if effect * residual <= 0:
+                    proposal['excluded_reason'] = 'Calculated aggregate effect opposes residual or is zero'
+                    continue
+                # Half-step checks detect clipping/nonlinearity. Size through the
+                # actual simulator; never assume one-for-one aggregate response.
+                half = simulate(book, row, [{'cell': driver, 'after': (before + desired) / 2}], fields, deductions)
+                linear = abs(half['gassco_change_mcm_d'] * 2 - effect) < 1e-8
+                fraction = min(1., cfg['residual_fraction'] * abs(residual) / abs(effect))
+                after = before + (desired - before) * fraction
+                scenario = simulate(book, row, [{'cell': driver, 'after': after}], fields, deductions)
+                for _ in range(20):
+                    if 0 < scenario['gassco_change_mcm_d'] * residual and abs(scenario['gassco_change_mcm_d']) <= cfg['residual_fraction'] * abs(residual) + 1e-8:
+                        break
+                    after = (before + after) / 2
+                    scenario = simulate(book, row, [{'cell': driver, 'after': after}], fields, deductions)
+                if abs(scenario['gassco_change_mcm_d']) < cfg['minimum_effect_mcm_d'] or abs(residual - scenario['gassco_change_mcm_d']) >= abs(residual):
+                    proposal['excluded_reason'] = 'No material, residual-improving supported step'
+                    continue
+            except (ValueError, TypeError, IndexError, ZeroDivisionError) as exc:
+                proposal['excluded_reason'] = str(exc)
+                continue
+            address = field['cell']
+            final = scenario['predicted_cells'][address]
+            remainder = rules.remaining(field, diagnostics, final)
+            required = remainder['field_remaining_days_rate_mcm_d']
+            limits = assessment['verified_operating_limits'] or {}
+            outside = final < assessment['minimum_forecast_mcm_d'] or (assessment['maximum_forecast_mcm_d'] is not None and final > assessment['maximum_forecast_mcm_d'] + 1e-8)
+            if outside:
+                assessment = {**assessment, 'outcome': 'Adjustment contradicted', 'scenario_available': False}
+                proposal.update(status='Adjustment contradicted', feasibility=assessment)
+                candidates.append(_contradicted_review(field, rule, metric, assessment, stage, month, diagnostics['forecast_mcm_d']))
+                continue
+            if required is not None and (required < 0 or (limits.get('evidence') and
+                    not limits.get('minimum_mcm_d', 0.) <= required <= limits.get('maximum_mcm_d', float('inf')))):
+                assessment = {**assessment, 'outcome': 'Adjustment contradicted', 'scenario_available': False,
+                    'constraint_reason': 'Independently observed field actuals imply an infeasible remaining-day rate'}
+                proposal.update(status='Adjustment contradicted', feasibility=assessment)
+                candidates.append(_contradicted_review(field, rule, metric, assessment, stage, month, diagnostics['forecast_mcm_d']))
+                continue
+            endpoint_output = endpoint['predicted_cells'][address]
+            bounds = sorted([0., endpoint_output - field['cached_mcm_d']])
+            range_info = {'minimum_change_mcm_d': bounds[0], 'maximum_change_mcm_d': bounds[1],
+                'minimum_forecast_mcm_d': field['cached_mcm_d'] + bounds[0],
+                'maximum_forecast_mcm_d': field['cached_mcm_d'] + bounds[1],
+                'minimum_manual_input': min(before, desired), 'maximum_manual_input': max(before, desired),
+                'aggregate_endpoint_change_mcm_d': effect, 'half_step_aggregate_change_mcm_d': half['gassco_change_mcm_d'],
+                'locally_linear': linear, 'range_kind': 'conditional evidence-bounded scenario range; not verified deliverability',
+                'bounds_calculation': 'unchanged forecast to diagnostic correction/flexibility anchor, subject to supported constraints',
+                'verified_operating_limits': assessment['verified_operating_limits'], 'feasibility': assessment,
+                'proposal_sizing': 'evidence endpoint, capped at configured fraction of residual; no zero-residual optimisation'}
+            text = rules.reason(rule, month, metric, assessment)
+            evaluation = {'field': field['field'], 'column': field['column'],
+                'existing_forecast_mcm_d': field['cached_mcm_d'], 'proposed_output_mcm_d': final,
+                'field_change_mcm_d': final - field['cached_mcm_d'], 'manual_adjustment': scenario['changes'][0],
+                'existing_manual_component_mcm_d': field['manual_component_mcm_d'],
+                'reason_for_review': text, 'rule_id': rule, 'source_metrics': metric, 'adjustment_range': range_info,
+                'feasibility': assessment, 'adjustment_outcome': assessment['outcome'],
+                'latest_confirmed_actual': next((p for p in reversed(d['history']) if p['observed_mcm_d'] is not None), None),
+                'observation_boundary': d['observation_boundary'], 'maintenance': deduction, 'operational_evidence': events,
+                'verification_status': 'Workbook-equivalent current-month arithmetic verified; operating magnitude conditional',
+                'value_type': 'scenario assumption; suggestion only', **remainder}
+            label = _label(field, rule, stage)
+            scenario.update(label=label, priority=stage, rule_id=rule, recommendation_tier='evidence-supported investigation' if stage == 1 else 'analyst balancing assumption',
+                evidence={'anchor': text, 'rule_id': rule, 'metrics': metric, 'adjustment_range': range_info, 'feasibility': assessment},
+                field_evaluations=[evaluation], suggestion_only=True, scenario_available=True, adjustment_outcome=assessment['outcome'],
+                future_period_effect='Only current-month manual component changed hypothetically; future and shared-facility effects unverified')
+            proposal.update(status=assessment['outcome'], range=range_info, suggested_manual_input=after,
+                aggregate_change_mcm_d=scenario['gassco_change_mcm_d'])
+            candidates.append(scenario)
+    rule_order = {'PROFILE_EXTREMUM': 0, 'MAINTENANCE_COMPARISON': 1, 'OBSERVED_RANGE': 2, 'OPERATING_FLEXIBILITY': 3}
+    candidates.sort(key=lambda s: (s['priority'], rule_order[s['rule_id']],
+        -abs(s['evidence']['feasibility']['diagnostic_aggregate_change_mcm_d']), s['label']))
+    # One preferred action per physical field; alternatives stay in diagnostics.
+    selected, used = [], set()
+    for scenario in candidates:
+        column = scenario['field_evaluations'][0]['column']
+        if column in used:
+            continue
+        used.add(column)
+        selected.append(scenario)
+        next(f for f in fields if f['column'] == column)['candidate_diagnostics']['selected'] = True
+    # Balancing alternatives are displayed only if the strongest independent
+    # corrections leave a residual of the same sign. Each remains optional.
+    correction_basis = []
+    for s in selected:
+        if s['priority'] == 1 and s.get('changes') and rules.joint_capacity_supported(
+                [f for item in correction_basis + [s] for f in item['field_evaluations']]):
+            correction_basis.append(s)
+    correction_changes = [c for s in correction_basis for c in s['changes']]
+    try:
+        corrections = simulate(book, row, correction_changes, fields, deductions)['gassco_change_mcm_d'] if correction_changes else 0.
+        correction_remainder = residual - corrections if production.numeric(residual) else None
+    except (ValueError, TypeError, IndexError, ZeroDivisionError):
+        correction_remainder = None  # Never size balancing against an unverified sum.
+    retained = []
+    for scenario in selected:
+        if scenario['priority'] == 1:
+            retained.append(scenario)
+            continue
+        if not production.numeric(correction_remainder) or scenario['gassco_change_mcm_d'] * correction_remainder <= 0:
+            continue
+        budget = cfg['residual_fraction'] * abs(correction_remainder)
+        if abs(scenario['gassco_change_mcm_d']) > budget:
+            change = scenario['changes'][0]
+            after = change['before'] + (change['after'] - change['before']) * budget / abs(scenario['gassco_change_mcm_d'])
+            resized = simulate(book, row, [{'cell': change['cell'], 'after': after}], fields, deductions)
+            if abs(resized['gassco_change_mcm_d']) > budget + 1e-8:
+                continue  # A discontinuous path has no verified conservative step.
+            scenario.update(resized)
+            evaluation = scenario['field_evaluations'][0]
+            field = next(f for f in fields if f['column'] == evaluation['column'])
+            value = resized['predicted_cells'][field['cell']]
+            evaluation.update(proposed_output_mcm_d=value, field_change_mcm_d=value-field['cached_mcm_d'],
+                manual_adjustment=resized['changes'][0], **rules.remaining(field, diagnostics, value))
+            limits = evaluation['feasibility']['verified_operating_limits'] or {}
+            required = evaluation['field_remaining_days_rate_mcm_d']
+            if ((limits.get('evidence') and not limits.get('minimum_mcm_d', 0.) <= value <= limits.get('maximum_mcm_d', float('inf')))
+                    or (required is not None and (required < 0 or (limits.get('evidence') and
+                    not limits.get('minimum_mcm_d', 0.) <= required <= limits.get('maximum_mcm_d', float('inf')))))):
+                continue
+            for proposal in field['candidate_diagnostics']['proposals']:
+                if proposal['rule_id'] == scenario['rule_id']:
+                    proposal.update(suggested_manual_input=after, aggregate_change_mcm_d=resized['gassco_change_mcm_d'])
+        if abs(scenario['gassco_change_mcm_d']) >= cfg['minimum_effect_mcm_d']:
+            scenario['evidence']['residual_after_joint_corrections_mcm_d'] = correction_remainder
+            retained.append(scenario)
+    selected = retained
+    for field in fields:
+        field['candidate_diagnostics']['selected'] = any(s['field_evaluations'][0]['column'] == field['column'] for s in selected)
+    result += selected
+    # Combine only independent controls and recalculate the full aggregate path.
+    combined = None
+    components = []
+    for scenario in selected:
+        if not scenario.get('changes'):
+            continue
+        changes = [c for s in components + [scenario] for c in s['changes']]
+        if not rules.joint_capacity_supported([f for s in components + [scenario] for f in s['field_evaluations']]):
+            continue
+        if len({c['cell'] for c in changes}) != len(changes):
+            continue
+        try:
+            trial = simulate(book, row, changes, fields, deductions)
+        except (ValueError, TypeError, IndexError, ZeroDivisionError):
+            continue
+        if production.numeric(residual) and abs(trial['gassco_change_mcm_d']) <= cfg['residual_fraction'] * abs(residual) + 1e-8 and abs(residual - trial['gassco_change_mcm_d']) < abs(residual - (combined['gassco_change_mcm_d'] if combined else 0.)):
+            combined, components = trial, components + [scenario]
+    if len(components) > 1:
+        combined.update(label='Combined field assumptions', priority=3, recommendation_tier='optional independent combination', suggestion_only=True,
+            scenario_available=True, adjustment_outcome='Conditional candidate' if any(s['adjustment_outcome'] == 'Conditional candidate' for s in components) else 'Adjustment supported',
+            field_evaluations=[f for s in components for f in s['field_evaluations']],
+            evidence={'anchor': 'Independent evidence-sized assumptions; analyst selection required',
+                'components': [{'label': s['label'], 'tier': s['recommendation_tier']} for s in components],
+                'interaction_mcm_d': combined['gassco_change_mcm_d'] - sum(s['gassco_change_mcm_d'] for s in components),
+                'calculation': 'full downstream simulation, not the sum of assumed unit sensitivities'})
+        result.append(combined)
+    for scenario in result[1:]:
+        scenario.update(unexplained_residual_mcm_d=residual - scenario['gassco_change_mcm_d'],
+            difference_from_workbook_mcm_d=scenario['gassco_change_mcm_d'],
+            additional_remaining_days_rate_mcm_d=scenario['gassco_change_mcm_d'] * diagnostics['days_in_month'] / diagnostics['remaining_days'] if diagnostics['remaining_days'] else None,
+            remaining_rate_interpretation='Conditional aggregate monthly-change equivalent; not verified field deliverability',
+            implied_aggregate_remaining_days_mcm_d=(scenario['gassco_mcm_d'] * diagnostics['days_in_month'] - diagnostics['actual_mtd_mcm_d'] * diagnostics['observed_days']) / diagnostics['remaining_days'] if diagnostics['remaining_days'] and diagnostics['complete_daily_coverage'] else None,
+            gates=['Confirm field and shared-facility headroom', 'Monthly change is not a verified field remaining-day rate'])
+    return result

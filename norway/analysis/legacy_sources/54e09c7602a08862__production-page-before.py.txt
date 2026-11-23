@@ -1,0 +1,139 @@
+"""Production decisions, maintenance uncertainty and field scenario detail."""
+import pandas as pd
+import streamlit as st
+
+from norway import candidates, ui, ui_session
+
+
+def maintenance(bundle):
+    evidence = bundle['maintenance']
+    st.markdown('**Maintenance and remaining-month uncertainty**')
+    current = evidence['fresh_operational_data_available'] and not ui_session.external_expired(bundle)
+    if evidence['fresh_operational_data_available']:
+        rows = [{'date': r['date'], 'Observed': r['unavailability_mcm_d'] if r['stage'] == 'source observation' else None,
+                 'Scheduled': r['unavailability_mcm_d'] if r['stage'] != 'source observation' else None}
+                for r in evidence['daily_unavailability']]
+        st.plotly_chart(ui.line_chart(rows, 'date', [('Observed', 'Observed', '#1b3348'),
+            ('Scheduled', 'Scheduled', '#AC0B3D')], height=135), width='stretch')
+        if not current:
+            st.caption('Saved source vintage; this schedule is stale and is not current operational evidence.')
+    else:
+        st.caption('Current daily schedule unavailable. Use Settings → Update external data; cached workbook maintenance is already deducted.')
+    revisions = evidence['historical_additions']
+    if revisions['summary_supported']:
+        st.write(f"Remaining-month net additions: **{revisions['median']:+.2f} mcm/d**; empirical P10–P90 "
+                 f"{revisions['p10']:+.2f} to {revisions['p90']:+.2f} ({revisions['sample_count']} years).")
+    else:
+        st.caption(f"{revisions['sample_count']} complete historical samples; no supported revision range.")
+    st.caption('Unavailable capacity, not production loss. Existing deductions and overlapping plant/field outages are not added again.')
+    events = (evidence['events'].get('data') or {}).get('events', [])
+    active = [e for e in events if e['status_as_of'] in ('active', 'upcoming')]
+    if active and current:
+        with st.expander(f'Active / upcoming events ({len(active)})'):
+            ui.table([{'Asset': e['asset'], 'From': pd.Timestamp(e['start']).strftime('%d %b'),
+                       'Through': pd.Timestamp(e['end_inclusive']).strftime('%d %b'),
+                       'Classification': e['classification']} for e in active], height=180)
+
+
+def field_detail(state, bundle, books, field, model):
+    deduction = field.get('maintenance')
+    left, right = st.columns([1.2, 1])
+    with left:
+        st.markdown('**Historical model output**')
+        if field['history']:
+            fig = ui.line_chart(field['history'], 'month', [('cached_mcm_d', field['field'].title(), '#1b3348')], height=170)
+            fig.update_xaxes(tickformat='%b %Y', nticks=5)
+            st.plotly_chart(fig, width='stretch')
+        else:
+            st.caption('No numeric historical series available for this field.')
+        st.caption('Cached monthly model history; actual/forecast boundary is unverified.')
+    with right:
+        if deduction:
+            ui.table([{'Gross': deduction['gross_mcm_d'], 'Maintenance': deduction['effective_deduction_mcm_d'],
+                       'Manual maintenance offset': deduction['manual_offset_mcm_d'], 'Net': deduction['net_forecast_mcm_d']}])
+            latest = (deduction['latest_operational'] or {}).get('monthly_assumption_mcm_d')
+            st.caption(f"Source maintenance {deduction['source_assumption_mcm_d']:.2f} mcm/d; latest source " +
+                       (f'{latest:.2f} mcm/d.' if latest is not None and not ui_session.external_expired(bundle) else 'unavailable or stale.'))
+        st.caption('Operating/regulatory limits and remaining-month deliverability require analyst confirmation.')
+        supported = 'sensitivity_mcm_d_per_unit' in field or bool(deduction and deduction['verified'] and deduction['manual_driver_supported'])
+        if supported:
+            initial = field['manual_component_mcm_d'] if 'sensitivity_mcm_d_per_unit' in field else deduction['manual_offset_mcm_d']
+            driver = field['cell'] if 'sensitivity_mcm_d_per_unit' in field else deduction['deduction_cell']
+            model['fields'].setdefault(field['column'], initial)
+            manual = ui.number('Hypothetical manual component (mcm/d)', model['fields'], field['column'],
+                               '_field_' + field['column'] + '_' + bundle['registration_id'] + bundle['reporting_month'])
+            try:
+                scenario = candidates.simulate(books['production'], bundle['validation']['production_row'],
+                    [{'cell': driver, 'after': manual}], bundle['production']['field_registry'], bundle['maintenance']['field_maintenance'])
+                total, change = scenario['gassco_mcm_d'], scenario['gassco_change_mcm_d']
+                gap = bundle['production']['diagnostics']['actual_mtd_mcm_d'] - total
+                st.write(f"Total **{total:.2f}** · impact **{change:+.2f}** · remaining gap **{gap:+.2f} mcm/d**")
+                if st.button('Save field scenario'):
+                    ui_session.save_scenario(state, bundle, scenario, field['field'].title() + f' ({change:+.2f} mcm/d)')
+                    st.toast('Scenario saved to Reviews; Excel unchanged.')
+            except (ValueError, TypeError) as exc:
+                st.error(str(exc))
+        else:
+            st.caption('No verified manual adjustment path; investigation required.')
+    with st.expander('Field formulas and operating constraints'):
+        st.code(field['formula'] or 'Cached input without a supported formula')
+        st.json({'cell': field['cell'], 'constraints': field['constraints_rows_6_to_12'],
+                 'maintenance': deduction, 'eligibility': field['eligibility']})
+
+
+def main():
+    st.subheader('Production')
+    state, bundle, books = ui.context()
+    p = bundle['production']
+    d = p['diagnostics']
+    gap = d['actual_mtd_mcm_d'] - d['forecast_mcm_d']
+    policy = d['policy']
+    st.markdown(f"Forecast **{d['forecast_mcm_d']:.2f}** · actual MTD **{d['actual_mtd_mcm_d']:.2f}** · "
+                f"gap (actual − forecast) **{gap:+.2f} mcm/d**")
+    st.caption(f"Target residual {policy['residual_mcm_d'][0]:g}–{policy['residual_mcm_d'][1]:g} mcm/d · "
+               f"{'approved' if policy['approved'] else 'provisional policy'} · {d['review_status']}")
+    left, right = st.columns([1.15, 1])
+    with left:
+        frame = pd.DataFrame(p['daily_comparison'])
+        frame['MTD'] = frame['actual_mcm_d'].expanding().mean()
+        fig = ui.line_chart(frame.to_dict('records'), 'date', [('actual_mcm_d', 'Daily production', '#8392a5'),
+                            ('MTD', 'MTD', '#1b3348')], height=185)
+        fig.add_hline(y=d['forecast_mcm_d'], line_color='#AC0B3D', line_dash='dot')
+        st.plotly_chart(fig, width='stretch')
+        required = d['required_remaining_rate_to_hold_forecast_mcm_d']
+        st.caption(f"{d['observed_days']} observed days · {d['remaining_days']} remaining" +
+                   (f' · {required:.2f} mcm/d required to hold forecast.' if required is not None else ' · Remaining-rate calculation unverified.'))
+    with right:
+        maintenance(bundle)
+    st.markdown('**Ranked adjustment suggestions**')
+    suggestions = [s for s in p['candidates'] if s.get('changes')]
+    labels = ['Combined field changes' if s['label'] == 'Combined evidence-sized changes'
+              else s['label'].replace(' maintenance assumption', ' maintenance').title() for s in suggestions]
+    choices = ['No change'] + labels
+    ui.table([{'Rank': i + 1, 'Scenario': labels[i], 'Total impact': s['gassco_change_mcm_d'],
+               'Remaining gap': -s['residual_mcm_d'], 'Target range': 'Within range' if s['within_provisional_residual_range'] else 'Outside range'}
+              for i, s in enumerate(suggestions)], height=min(245, 34 + 28 * max(len(suggestions), 1)))
+    st.caption('mcm/d · conditional arithmetic; feasibility requires review. No-change remains available.')
+    a, b, c = st.columns([2, 2, 1])
+    model = ui.draft(bundle)
+    if '_production_suggestion' not in st.session_state:
+        st.session_state['_production_suggestion'] = model.get('suggestion', 'No change')
+    selected = a.selectbox('Scenario to save', choices, key='_production_suggestion',
+        on_change=ui.remember, args=(model, 'suggestion', '_production_suggestion'))
+    fields = [f for f in p['field_registry'] if f['eligible_for_sensitivity'] or f.get('maintenance')]
+    field_names = [f['field'].title() for f in fields]
+    if '_selected_field' not in st.session_state:
+        st.session_state['_selected_field'] = model['field'] if model['field'] in field_names else None
+    field_name = b.selectbox('Inspect field', field_names, index=None, placeholder='History, constraints and scenario',
+        key='_selected_field', on_change=ui.remember, args=(model, 'field', '_selected_field'))
+    c.write('')
+    if c.button('Save scenario'):
+        suggestion = suggestions[choices.index(selected) - 1] if selected != 'No change' else {'kind': 'no-change', **d['no_change']}
+        ui_session.save_scenario(state, bundle, suggestion, selected)
+        st.toast('Scenario saved to Reviews; Excel unchanged.')
+    if field_name:
+        field_detail(state, bundle, books, fields[field_names.index(field_name)], model)
+
+
+if __name__ == '__main__':
+    main()

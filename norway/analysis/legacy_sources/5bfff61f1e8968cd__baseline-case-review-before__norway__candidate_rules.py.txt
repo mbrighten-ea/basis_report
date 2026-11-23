@@ -1,0 +1,307 @@
+"""Deterministic field screening. Rates are monthly-average mcm/d.
+
+Configuration is a conservative analyst convention, not a fitted model or an
+approved operating limit. No source access or presentation dependencies belong here.
+"""
+import calendar
+import statistics
+from datetime import date
+
+from . import production
+from .workbooks import cell
+
+VERSION = 'field-rules-3'
+DEFAULTS = {'profile_fraction': .20, 'history_fraction': .20,
+            'max_history_lead_months': 6, 'balancing_fraction': .5,
+            'continuity_fraction': .25, 'residual_fraction': .75,
+            'minimum_effect_mcm_d': .01}
+
+
+def index(month):
+    return int(month[:4]) * 12 + int(month[5:7])
+
+
+def settings(config=None):
+    result = {**DEFAULTS, **(config or {})}
+    if set(result) != set(DEFAULTS):
+        raise ValueError('Unknown candidate configuration')
+    if any(not production.numeric(v) or v <= 0 for v in result.values()):
+        raise ValueError('Candidate settings must be positive finite numbers')
+    if any(result[k] >= 1 for k in ('profile_fraction', 'history_fraction', 'balancing_fraction',
+                                   'continuity_fraction', 'residual_fraction')):
+        raise ValueError('Candidate fractions must be below one')
+    return result
+
+
+def profile(book, row, field, diagnostic, deduction, config):
+    """Interpolate adjacent net rates after removing explicit maintenance changes.
+
+    Stable recurring seasonal dips are screened with prior observed triples.
+    Monotone depletion and major ramps are not isolated anomalies.
+    """
+    current = field['cached_mcm_d']
+    col = field['column']
+    adjacent = [cell(book, production.SHEET, f'{col}{r}') for r in (row - 1, row + 1)]
+    if not all(production.numeric(v) and v > 0 for v in [current, *adjacent]):
+        return None
+    month = cell(book, production.SHEET, f'E{row}')[:7]
+    if any(not isinstance(cell(book, production.SHEET, f'E{r}'), str) or
+           abs(index(cell(book, production.SHEET, f'E{r}')) - index(month)) != 1 for r in (row - 1, row + 1)):
+        return None
+    start = diagnostic.get('operating_trend_review', {}).get('production_start')
+    if start and index(month) - index(start) < 2:
+        return None
+    losses = [0., 0., 0.]
+    if deduction:
+        dc = deduction['deduction_cell'].rsplit('!', 1)[1].rstrip('0123456789')
+        losses = [cell(book, production.SHEET, f'{dc}{r}') for r in (row - 1, row, row + 1)]
+        if not deduction['verified'] or not all(production.numeric(v) and v >= 0 for v in losses):
+            return None
+    gross = [adjacent[0] + losses[0], current + losses[1], adjacent[1] + losses[2]]
+    if min(gross[0], gross[2]) < max(gross[0], gross[2]) * .5:
+        return None  # Major transition/ramp: interpolation is not a normal-rate estimate.
+    seasonal, seasonal_evidence = [], []
+    history = diagnostic.get('history', [])
+    for a, b, c in zip(history, history[1:], history[2:]):
+        values = [p.get('observed_mcm_d') for p in (a, b, c)]
+        if b['month'][5:7] == month[5:7] and b['month'] < month and all(
+                production.numeric(v) and v > 0 for v in values) and index(c['month']) - index(a['month']) == 2 and (not start or a['month'] >= start[:7]):
+            seasonal.append(values[1] / ((values[0] + values[2]) / 2))
+            seasonal_evidence.append({'months': [p['month'] for p in (a,b,c)],
+                'observed_mcm_d': values, 'source_cells': [p.get('source_cell') for p in (a,b,c)]})
+    season = statistics.median(seasonal) if len(seasonal) >= 2 else 1.
+    anchor = max(0., (gross[0] + gross[2]) / 2 * season - losses[1])
+    relative = (current - anchor) / anchor if anchor else 0.
+    # Require a local extremum as well as a material departure from interpolation.
+    extremum = gross[1] < min(gross[0], gross[2]) or gross[1] > max(gross[0], gross[2])
+    return {'rule_id': 'PROFILE_EXTREMUM', 'triggered': extremum and abs(relative) >= config['profile_fraction'],
+            'anchor_mcm_d': anchor, 'relative_difference': relative,
+            'adjacent_mcm_d': adjacent, 'maintenance_mcm_d': losses,
+            'seasonal_ratios': seasonal, 'seasonal_evidence': seasonal_evidence, 'seasonal_multiplier': season,
+            'calculation': 'mean(adjacent net + adjacent deduction) * historical seasonal ratio - current deduction',
+            'source_cells': [f'{production.SHEET}!{col}{r}' for r in (row - 1, row, row + 1)]}
+
+
+def operating(diagnostic, month, config):
+    """Robust recent range and trend; exceptional lows are retained but not normal."""
+    start = diagnostic.get('operating_trend_review', {}).get('production_start')
+    rows = [p for p in diagnostic.get('history', []) if production.numeric(p.get('observed_mcm_d'))
+            and p['month'] < month and p.get('cutoff_eligible', True)
+            and (not isinstance(start, str) or p['month'] >= start[:7])]
+    recent = rows[-6:]
+    if len(recent) < 3:
+        return {'usable': False, 'reason': 'Fewer than three source-reconciled observations before the review month'}
+    lead = index(month) - index(recent[-1]['month'])
+    if lead > config['max_history_lead_months']:
+        return {'usable': False, 'reason': 'Observed operating evidence is too old', 'lead_months': lead}
+    median = statistics.median(p['observed_mcm_d'] for p in recent)
+    normal = [p for p in recent if p['observed_mcm_d'] >= median * .5]
+    if len(normal) < 3 or median <= 0:
+        return {'usable': False, 'reason': 'Insufficient positive operating history after exceptional-low screening'}
+    values = [p['observed_mcm_d'] for p in normal]
+    slopes = [(b['observed_mcm_d'] - a['observed_mcm_d']) / (index(b['month']) - index(a['month']))
+              for i, a in enumerate(normal) for b in normal[i + 1:] if index(b['month']) != index(a['month'])]
+    trend = statistics.median(slopes)
+    trend_anchor = statistics.median(p['observed_mcm_d'] + trend * (index(month) - index(p['month'])) for p in normal)
+    seasonal = [p['observed_mcm_d'] for p in rows if p['month'][5:7] == month[5:7]]
+    anchor = statistics.median(seasonal) if len(seasonal) >= 2 else trend_anchor
+    mad = statistics.median(abs(v - statistics.median(values)) for v in values)
+    width = max(2 * mad, config['history_fraction'] * max(anchor, median))
+    return {'usable': True, 'observations': recent, 'normal_observations': normal,
+            'excluded_exceptional_lows': [p for p in recent if p not in normal],
+            'lead_months': lead, 'median_mcm_d': median, 'trend_mcm_d_per_month': trend,
+            'anchor_mcm_d': max(0., anchor), 'lower_mcm_d': max(0., anchor - width),
+            'upper_mcm_d': max(0., anchor + width), 'mad_mcm_d': mad,
+            'seasonal_observations': seasonal,
+            'calculation': 'median pairwise monthly trend projected to review month; same-calendar-month median if >=2; band=max(2*MAD, configured fraction*anchor)',
+            'publication_verified': all(p.get('available_as_of_verified', False) for p in normal),
+            'limits_verified': False}
+
+
+def quantile(values, fraction):
+    """Linear interpolation between ordered observations, never an observed maximum."""
+    values = sorted(values)
+    position = (len(values) - 1) * fraction
+    lower = int(position)
+    return values[lower] + (values[min(lower + 1, len(values)-1)] - values[lower]) * (position-lower)
+
+
+def balancing(field, diagnostic, operating_range, config, direction=None):
+    if not operating_range.get('usable'):
+        return None
+    recent = diagnostic['operating_trend_review']['recent_confirmed_months'][-3:]
+    if len(recent) < 3:
+        return None
+    values = [r['mcm_d'] for r in recent]
+    anchor = statistics.median(values)
+    # A strong trend or a broad operating transition is insufficient balancing evidence.
+    if anchor <= 0 or abs(operating_range['trend_mcm_d_per_month']) > anchor * .2:
+        return None
+    current = field['cached_mcm_d']
+    scale = field.get('constraints_rows_6_to_12', {}).get('Max m3/d', {}).get('cached_value')
+    if production.numeric(scale) and scale > current:
+        anchor = min(anchor, scale)
+    # Discovery is independent of an assumed correction package. A modest move
+    # within the recent interquartile range can be an alternative even when the
+    # recent median lies on the other side of today's forecast. Require the
+    # trend/seasonal screening band to agree with that direction as well.
+    normal = [p['observed_mcm_d'] for p in operating_range['normal_observations']]
+    lower = max(0., quantile(normal, .25), operating_range['lower_mcm_d'])
+    upper = min(quantile(normal, .75), operating_range['upper_mcm_d'])
+    direction = direction or (1 if anchor > current else -1)
+    median_direction = direction * (anchor-current) > 0
+    boundary = anchor if median_direction else upper if direction > 0 else lower
+    if production.numeric(scale) and scale > current and direction > 0:
+        boundary = min(boundary, scale)
+    endpoint_step = direction * min(max(0., direction*(boundary-current)), current * config['continuity_fraction'])
+    # Preserve the modest median-based proposal, while exposing its larger
+    # continuity-bounded envelope separately. IQR alternatives take a half step.
+    step = ((anchor-current) * config['balancing_fraction'] if median_direction else
+            endpoint_step * config['balancing_fraction'])
+    step = direction * min(max(0., direction*step), abs(endpoint_step))
+    if not endpoint_step:
+        return None
+    return {'rule_id': 'OPERATING_FLEXIBILITY', 'anchor_mcm_d': anchor, 'target_mcm_d': current + step,
+            'endpoint_mcm_d': current + endpoint_step, 'recent_iqr_mcm_d': [quantile(normal,.25),quantile(normal,.75)],
+            'screening_band_mcm_d': [operating_range['lower_mcm_d'],operating_range['upper_mcm_d']],
+            'basis': 'recent median' if median_direction else 'recent interquartile range and trend/seasonal band',
+            'normal_observations': operating_range['normal_observations'],
+            'recent_observations': recent, 'model_scale_mcm_d': scale, 'limits_verified': False,
+            'calculation': f"Median-directed range, or recent IQR intersected with trend/seasonal band when median opposes direction; capped at {config['continuity_fraction']:.0%} continuity and positive model-scale headroom; proposal uses {config['balancing_fraction']:.0%} step toward evidence boundary. Not a technical capacity estimate"}
+
+
+def remaining(field, diagnostics, proposed):
+    """Only independently sourced daily field measurements can verify a remainder."""
+    actual = field.get('current_month_actuals') or {}
+    points = actual.get('daily_mcm_d', {})
+    as_of = diagnostics.get('review_as_of', diagnostics['data_as_of'])
+    required_dates = [as_of[:8] + f'{d:02}' for d in range(1, date.fromisoformat(as_of).day + 1)]
+    valid = actual.get('independent_source') and actual.get('unit') == 'mcm/d' and actual.get('available_at', '9999')[:10] <= as_of
+    valid = valid and all(d in points and production.numeric(points[d]) and points[d] >= 0 for d in required_dates)
+    days = diagnostics['days_in_month']
+    left = days - len(required_dates)
+    return {'field_remaining_days_rate_mcm_d': (proposed * days - sum(points[d] for d in required_dates)) / left if valid and left else None,
+            'field_actuals_verified': bool(valid),
+            'remaining_days_limitation': 'Independent daily field actuals used through review date' if valid else
+                'No verified daily field actuals; monthly adjustment is conditional, without a verified remaining-day deliverability requirement'}
+
+
+def within_limits(value, limits):
+    maximum = limits.get('maximum_mcm_d')
+    return limits.get('minimum_mcm_d',0.) <= value and (maximum is None or value <= maximum+1e-8)
+
+
+def current_constraints(events, month, as_of):
+    """Restrict saved event matches to information and periods relevant now."""
+    last = calendar.monthrange(int(month[:4]), int(month[5:7]))[1]
+    end = month + f'-{last:02}'
+    matching, excluded = [], []
+    for event in events.get('matching_events', []):
+        publication = event.get('publication_at')
+        if (publication and publication[:10] > as_of) or event.get('start', month + '-01') > end or event.get('end_inclusive', end) <= as_of:
+            excluded.append({'event_id': event.get('event_id'), 'reason': 'Outside remaining review month or not yet published'})
+        else:
+            matching.append(event)
+    return {**events, 'matching_events': matching, 'excluded_matches': excluded}
+
+
+def feasibility(field, events, target, month, as_of):
+    """Stage B: qualify a diagnostic without treating capacity outages as gas loss.
+
+    Shared bounds require verified capacity AFTER restrictions, baseline expected
+    throughput, a field response coefficient and compatible monthly-average units.
+    Unavailable-capacity announcements alone supply none of these quantities.
+    """
+    current = field['cached_mcm_d']
+    lower, upper = 0., float('inf')
+    uncertainty, checks = [], []
+    compatible = False
+    limits = field.get('verified_operating_limits') or {}
+    timely = lambda x: not x.get('available_at') or x['available_at'][:10] <= as_of
+    if limits.get('evidence'):
+        lo, hi = limits.get('minimum_mcm_d', 0.), limits.get('maximum_mcm_d')
+        compatible = (limits.get('verified', True) and timely(limits) and limits.get('unit', 'mcm/d') == 'mcm/d'
+                      and limits.get('month', month) == month and production.numeric(lo) and lo >= 0
+                      and (hi is None or production.numeric(hi) and hi >= lo))
+        if compatible:
+            lower, upper = lo, hi if hi is not None else upper
+        else:
+            uncertainty.append('Operating limit has incompatible or unavailable evidence')
+    assessed = set()
+    for assessment in field.get('shared_facility_capacity', []):
+        capacity, throughput, response = [assessment.get(k) for k in
+            ('effective_capacity_mcm_d', 'expected_throughput_mcm_d', 'field_response_mcm_d_per_mcm_d')]
+        verified = (assessment.get('verified') is True and assessment.get('evidence') and timely(assessment)
+                    and assessment.get('month') == month and assessment.get('unit') == 'mcm/d'
+                    and assessment.get('rate_basis') == 'monthly_average'
+                    and all(production.numeric(v) and v >= 0 for v in (capacity, throughput, response)) and response > 0)
+        if not verified:
+            uncertainty.append('Shared-facility headroom, period, units or field response unverified')
+            continue
+        headroom = max(0., capacity - throughput)
+        checks.append({**assessment, 'available_headroom_mcm_d': headroom,
+            'maximum_field_increase_mcm_d': headroom / response,
+            'calculation': 'max(0, effective capacity after restrictions - expected throughput) / verified field response'})
+        assessed.add(maintenance_key(assessment.get('asset', '')))
+        upper = min(upper, current + headroom / response)
+    unknown_matches = [e for e in events.get('matching_events', []) if maintenance_key(e.get('asset', '')) not in assessed]
+    if unknown_matches:
+        uncertainty.append('Shared-facility capacity review required' if any(e.get('relationship') == 'shared infrastructure' for e in unknown_matches)
+                           else 'Operating impact of announced restriction unverified')
+    if not events.get('event_read_available') or events.get('coverage_warnings'):
+        uncertainty.append('Operational data coverage incomplete')
+    bounded = max(lower, min(upper, target))
+    contradicted = upper < lower or bool((target-current) * (bounded-current) <= 0 and target != current and (lower > 0 or upper != float('inf')))
+    outcome = 'Adjustment contradicted' if contradicted else 'Conditional candidate' if uncertainty else 'Adjustment supported'
+    return {'outcome': outcome, 'scenario_available': not contradicted,
+            'current_mcm_d': current, 'diagnostic_target_mcm_d': target, 'bounded_target_mcm_d': current if contradicted else bounded,
+            'minimum_forecast_mcm_d': lower, 'maximum_forecast_mcm_d': None if upper == float('inf') else upper,
+            'magnitude_limited': bounded != target, 'uncertainties': uncertainty,
+            'shared_capacity_checks': checks, 'verified_operating_limits': limits if limits.get('evidence') and compatible else None,
+            'unknown_constraint_assets': [e.get('asset') for e in unknown_matches],
+            'interpretation': 'Review classification only; never approval or permission to edit/publish a forecast'}
+
+
+def maintenance_key(value):
+    # Use the established physical asset normalisation, without selecting names.
+    from .maintenance import key
+    return key(value)
+
+
+def joint_capacity_supported(evaluations):
+    """Check combined field increments against each shared capacity envelope."""
+    groups = {}
+    for evaluation in evaluations:
+        for check in evaluation.get('feasibility', {}).get('shared_capacity_checks', []):
+            key = maintenance_key(check['asset'])
+            item = groups.setdefault(key, {'headroom': check['available_headroom_mcm_d'], 'increment': 0.})
+            item['headroom'] = min(item['headroom'], check['available_headroom_mcm_d'])
+            item['increment'] += evaluation['field_change_mcm_d'] * check['field_response_mcm_d_per_mcm_d']
+    return all(g['increment'] <= g['headroom'] + 1e-8 for g in groups.values())
+
+
+def reason(rule, month, metrics, assessment=None):
+    name = date.fromisoformat(month + '-01').strftime('%B')
+    if rule == 'PROFILE_EXTREMUM':
+        direction = 'below' if metrics['relative_difference'] < 0 else 'above'
+        text = f"{name} forecast is {abs(metrics['relative_difference']):.0%} {direction} adjacent months after seasonal and maintenance adjustments"
+    elif rule == 'MAINTENANCE_COMPARISON':
+        direction = 'exceeds' if metrics['difference_mcm_d'] > 0 else 'is below'
+        text = f"{name} modelled maintenance deduction {direction} the source assumption by {abs(metrics['difference_mcm_d']):.2f} mcm/d; comparability needs review"
+    elif rule == 'OBSERVED_RANGE':
+        direction = 'below' if metrics['current_mcm_d'] < metrics['lower_mcm_d'] else 'above'
+        text = f"{name} forecast {metrics['current_mcm_d']:.2f} is {direction} the recent trend-adjusted observed range {metrics['lower_mcm_d']:.2f}–{metrics['upper_mcm_d']:.2f} mcm/d; conditional correction"
+    else:
+        basis = 'recent interquartile range' if metrics.get('basis','').startswith('recent interquartile') else 'recent observed median'
+        text = f"{name} {basis} supports a balancing assumption; range to {metrics.get('endpoint_mcm_d', metrics['anchor_mcm_d']):.2f} mcm/d, deliverability unverified"
+    if assessment:
+        direction = 'upward' if assessment['diagnostic_target_mcm_d'] > metrics.get('current_mcm_d', assessment.get('current_mcm_d', assessment['diagnostic_target_mcm_d'])) else 'proposed'
+        if assessment['outcome'] == 'Adjustment contradicted':
+            text += '; adjustment contradicted by a verified operating constraint'
+        elif assessment['outcome'] == 'Conditional candidate':
+            text += '; conditional: ' + ('upward adjustment requires shared-facility capacity review' if
+                'Shared-facility capacity review required' in assessment['uncertainties'] and direction == 'upward' else
+                'operating feasibility requires review')
+        elif assessment['magnitude_limited']:
+            text += '; magnitude limited by verified capacity'
+    return text + '.'

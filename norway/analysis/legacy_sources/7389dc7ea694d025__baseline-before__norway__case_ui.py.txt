@@ -1,0 +1,116 @@
+"""Compact field judgement; calculations and provenance remain inspectable."""
+import pandas as pd
+import streamlit as st
+from . import field_evidence, production, ui
+
+
+def rate(value):
+    return f'{value:.4f}' if production.numeric(value) else 'Not established'
+
+
+def explanation_sections(field,record,month,analyst=None,allocation=None):
+    """Human text from the same immutable evidence used by charts and exports."""
+    d=record['decision']; g=record['generated_evidence']; r=g.get('recovery',{})
+    current=field['cached_mcm_d']; central=d.get('suggested_forecast_mcm_d')
+    label=pd.Timestamp(month).strftime('%B')
+    source=g['source']; recent=sorted(source.get('history',[])[-2:]+source.get('estimated_history',[]),key=lambda p:p['month'])[-3:]
+    observations=[]
+    for p in recent:
+        category='estimated from the workbook formula' if p in source.get('estimated_history',[]) and (
+            'formula' in p.get('estimate_origin','').lower() or p.get('original_formula')) else (
+            'estimated in the workbook' if p in source.get('estimated_history',[]) else 'reported')
+        observations.append(pd.Timestamp(p['month']).strftime('%B')+' '+rate(p['mcm_d'])+' ('+category+')')
+    workbook=f'{rate(current)} mcm/d in {label}. '
+    if r.get('workbook_rebound'): workbook+='The workbook assumes recovery from the latest completed month. '
+    elif g['operating']['operating_behaviour']=='persistent decline': workbook+='The workbook retains its field-specific decline and maintenance assumptions. '
+    else: workbook+='The field-specific profile and existing manual changes are included. '
+    workbook+='; '.join(observations)+(' mcm/d.' if observations else '')
+    construction=g['construction']; deduction=construction.get('explicit_deduction')
+    if deduction:
+        workbook+=' The net rate already includes the effective maintenance deduction of '+rate(deduction['effective_deduction_mcm_d'])+' mcm/d.'
+    elif construction.get('existing_manual_mcm_d'):
+        workbook+=f" The existing {construction['existing_manual_mcm_d']:+.4f} mcm/d analyst input is included once."
+    if production.numeric(central) and abs(central-current)>1e-8:
+        selected=next(c for c in d['cases'] if c['id']==d['selected_case'])
+        basis='An isolated dip in the workbook profile supports a conditional alternative' if selected['kind']=='profile repair' else 'Dated, scope-matched field evidence supports a conditional alternative'
+        change=basis+f' of {rate(central)} mcm/d. '
+        change+='The operating assumption remains conditional on the matched field gas scope.'
+    elif production.numeric(central):
+        change='Keeping the workbook is the best-supported field view. '
+        if r.get('recovery_supported'):
+            change+='The available operating update supports recovery; it does not establish an exact field gas rate.'
+        elif r.get('workbook_rebound'):
+            change+='A delayed restart or continuing restriction could lower output, but a lower field gas rate has not been established. '
+            if r.get('latest_estimate_dependent'): change+='The completed-month formula estimate does not confirm continued weakness. '
+            change+='A dated restart restriction or measured review-month field gas output would test that assumption.'
+        else: change+='Recent production alone does not establish an error in this month’s profile or maintenance assumption.'
+    else:
+        change=('Reported field production is unavailable; completed estimates alone cannot establish an independent correction.' if not source.get('history') else
+            'An independent correction is not established. Field scope or forecast reproduction needs resolution before a recommendation can be validated.')
+    if r.get('named_interruption_timing') and not r.get('recovery_supported'):
+        change+=' The local evidence identifies planned interruption timing; a scheduled end does not confirm restart.'
+    restrictions=r.get('review_month_restrictions',[])
+    if restrictions:
+        event=restrictions[0]
+        change+=' The cached '+str(event.get('asset','field'))+' restriction covers '+event['start']+' to '+event['end_inclusive']+'; capacity unavailability is not automatically a field gas loss.'
+    else:
+        hosts=list(dict.fromkeys(a for f in record.get('curated_context',[]) for a in f.get('shared_assets',[])))
+        if hosts: change+=' '+', '.join(hosts)+' are shared infrastructure; their capacity does not establish this field’s gas loss.'
+    ranges=d.get('adjustment_ranges',{})
+    def endpoint(side):
+        v=ranges.get(side,{}).get('change_mcm_d')
+        return f'{v:+.4f} mcm/d' if production.numeric(v) else 'Not established'
+    interval='Downside '+endpoint('down')+' | Upside '+endpoint('up')+'. '
+    interval+='Conditional one-month alternatives; not a verified physical maximum. '
+    comparable=g.get('comparable_range',{})
+    if comparable.get('available') and comparable.get('normal_variability_comparable'):
+        interval+=f"Profile variability uses {comparable['count']} comparable reported months. Screened P20/P80 cases are optional alternatives; wider P10/P90 diagnostics remain in Technical details. "
+    elif comparable.get('operating_limitation'):
+        interval+='Recovery or seasonal changes require named operating alternatives; the percentile diagnostic stays exploratory. '
+    interval+='Independent change: '+(f'{central-current:+.4f} mcm/d.' if production.numeric(central) else 'Not established.')
+    independent_allocation=bool(allocation and allocation.get('role')=='independent forecast correction')
+    suggested=allocation['change_mcm_d'] if allocation and not independent_allocation else 0.
+    selection='Your adjustment '+(f'{analyst-current:+.4f} | Your forecast {rate(analyst)} mcm/d. Included.'
+        if production.numeric(analyst) else 'Not applied. Not included; remembered edits remain drafts.')
+    selection+=f' Suggested balancing adjustment {suggested:+.4f} mcm/d.'
+    if independent_allocation:selection+=' The recommendation uses the full independent conditional correction.'
+    return {'Workbook forecast':workbook,'Why might it change?':change,
+        'Reasonable adjustment range':interval,'Your selection':selection}
+
+
+
+def details(field,record,bundle,analyst=None,package=None):
+    allocated=(package or {}).get('allocations',{}).get(field['column'])
+    suggested=(package or {}).get('selected_forecasts',{}).get(field['column'])
+    row=next((r for r in (package or {}).get('inventory',[]) if r['column']==field['column']),{})
+    directional=row.get('directional_suggested_change_mcm_d')
+    st.markdown('**'+field['field'].title()+'**')
+    chart,explanation=st.columns([.65,.35])
+    with chart:
+        ui.plot(field_evidence.monthly_chart(field,bundle['reporting_month'],record,analyst,package_value=suggested,
+                package_role='Recommended independent forecast' if allocated and allocated.get('role')=='independent forecast correction' else 'Suggested balancing forecast'),
+            'Reported production, connected provisional estimates, workbook forecast and two-sided scenario ranges')
+        if any(production.numeric(v) and abs(v-field['cached_mcm_d'])>1e-8 for v in (analyst,suggested)):
+            st.caption('Only '+pd.Timestamp(bundle['reporting_month']).strftime('%B')+' is adjusted; later months follow the workbook.')
+    with explanation:
+        for title,text in explanation_sections(field,record,bundle['reporting_month'],analyst,allocated).items():
+            st.markdown('**'+title+'**')
+            st.write(text)
+        if production.numeric(directional):
+            st.caption(f"Directional change to test: {directional:+.4f} mcm/d. "+row.get('directional_suggestion_reason',''))
+            if not allocated:
+                st.caption('Alternative only; not included in the recommended package.')
+    a,b=st.columns(2)
+    with a:
+        ui.plot(field_evidence.adjustment_chart(field,record,row,analyst),'Signed scenario range and selected changes, in full-month mcm/d')
+    with b:
+        ui.plot(field_evidence.supporting_chart(record),'Recent operating comparisons; historical net output is not physical capacity')
+    with st.expander('Possible forecast scenarios and evidence'):
+        ranges=record['decision'].get('adjustment_ranges',{})
+        ui.table([{'Direction':side.title(),'Change (mcm/d)':ranges.get(side,{}).get('change_mcm_d'),
+            'Assumption':ranges.get(side,{}).get('assumption'),'Limit':ranges.get(side,{}).get('binding_reason')}
+            for side in ('down','up')])
+        for fact in record['curated_context']:
+            st.caption(fact['published_at']+' — '+fact['text']+' [Source]('+fact['source']+')')
+    with st.expander('Technical details'):
+        st.json({'record':record,'allocation':allocated},expanded=False)

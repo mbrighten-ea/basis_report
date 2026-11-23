@@ -1,0 +1,79 @@
+"""Read-only evidence checks pinned to the updated October private source vintage."""
+import unittest
+
+from norway import candidates, field_evidence, field_scenarios, maintenance, production, profiles
+from norway.workbooks import DEFAULT_STATE, PARSER_VERSION, ROOT, cell, digest, month_row, read_parsed
+
+OCTOBER_PRODUCTION = 'fa3bf9bbe91dc920558ff9f3b5ac3a5bd0bda1e9f3182055d3973f5909c885c3'
+
+
+class CurrentFieldEvidenceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.source = ROOT/'excel_files/Norwegian production model.xlsx'
+        if not cls.source.is_file():
+            raise unittest.SkipTest('Private current workbook unavailable')
+        cls.before = digest(cls.source)
+        # Analysts replace the defaults regularly; that must not move this fixed
+        # Halten/Aasta regression case to an unrelated future reporting month.
+        parsed = DEFAULT_STATE/'.state/parsed'/(OCTOBER_PRODUCTION+'-'+PARSER_VERSION+'.json')
+        if not parsed.is_file():
+            raise unittest.SkipTest('Current private parsed vintage unavailable')
+        cls.book = read_parsed(parsed)
+        cls.month = cell(cls.book,production.SHEET,'E18')[:7]
+        cls.row = month_row(cls.book,production.SHEET,'E',cls.month)
+        cls.fields = production.registry(cls.book,cls.row)
+        source_index = profiles.monthly_source_index(cls.book)
+        for field in cls.fields:
+            field['profile_diagnostics'] = profiles.inspect(cls.book,cls.row,field,cls.month+'-22',source_index=source_index)
+        # A declared test residual isolates presentation of current source evidence;
+        # this is not an assertion about the live operating/maintenance outlook.
+        total = cell(cls.book,production.SHEET,f'HN{cls.row}')
+        cls.diagnostics = production.diagnostics(total,total+4.,cls.month,[cls.month+f'-{day:02}' for day in range(1,23)])
+        cls.evidence = maintenance.analyse(None,cls.book,cls.row,cls.month,cls.month+'-22')
+        cls.options = field_scenarios.catalogue(candidates.generate(cls.book,cls.row,cls.diagnostics,
+            cls.fields,cls.evidence,{'difference_from_workbook_mcm_d':4.}))
+
+    @classmethod
+    def tearDownClass(cls):
+        assert digest(cls.source)==cls.before
+
+    def test_halten_conditional_sizing_is_smaller_than_screening_range(self):
+        field = next(field for field in self.fields if field['field'].casefold()=='halten øst')
+        e = self.options[field['column']]['field_evaluations'][0]
+        self.assertEqual(e['rule_id'],'OPERATING_FLEXIBILITY')
+        self.assertEqual(e['adjustment_outcome'],'Conditional candidate')
+        self.assertLess(e['field_change_mcm_d'],e['adjustment_range']['maximum_change_mcm_d'])
+        steps,note = field_evidence.sizing_steps(field,e)
+        values = {row['Step']:row['Value'] for row in steps}
+        expected = e['manual_adjustment']['before']+(e['adjustment_range']['endpoint_manual_input']-
+            e['manual_adjustment']['before'])*values['Initial sizing fraction']
+        self.assertAlmostEqual(expected,e['manual_adjustment']['after'],places=10)
+        self.assertEqual(values['Final suggested field forecast'],e['proposed_output_mcm_d'])
+        self.assertIsNone(note)
+
+    def test_investigation_available_rule_profiles_and_non_candidate(self):
+        field = next(field for field in self.fields if field['field'].casefold()=='aasta hansteen')
+        option = self.options[field['column']]
+        self.assertFalse(field_scenarios.executable(option))
+        self.assertEqual(option['changes'],[])
+        e = option['field_evaluations'][0]
+        chart = field_evidence.monthly_chart(field,self.month,e)
+        self.assertEqual(next(trace for trace in chart.data if trace.name=='Suggested revision').y[0],e['proposed_output_mcm_d'])
+        for rule in ('PROFILE_EXTREMUM','MAINTENANCE_COMPARISON'):
+            for option in self.options.values():
+                if option['rule_id']!=rule:
+                    continue
+                e = option['field_evaluations'][0]
+                self.assertIsNotNone(field_evidence.supporting_chart(e,self.month))
+                if rule=='MAINTENANCE_COMPARISON' and 'period' in e['source_metrics']:
+                    self.assertEqual(e['source_metrics']['period'],self.month)
+                    self.assertEqual(e['source_metrics']['unit'],'mcm/d')
+        contextual = next(field for field in self.fields if field['column'] not in self.options and field.get('profile_diagnostics',{}).get('history'))
+        chart = field_evidence.monthly_chart(contextual,self.month)
+        self.assertFalse(any(trace.name=='Suggested revision' for trace in chart.data))
+        self.assertTrue(any(trace.name=='Workbook forecasts' for trace in chart.data))
+
+
+if __name__=='__main__':
+    unittest.main()

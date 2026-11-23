@@ -1,0 +1,18 @@
+import json
+from pathlib import Path
+import time
+from norway import review,field_scenarios,sources
+from norway.experiments.compare_cases import saved_context
+from norway.workbooks import DEFAULT_STATE,opened
+old=json.loads(Path('outputs/norway_field_workbench/20261030-01/identity.json').read_text())
+start=time.perf_counter()
+b=review.analyse(DEFAULT_STATE,old['reporting_month'],old['as_of'],old['registration_id'])
+print('review_seconds',time.perf_counter()-start,flush=True)
+with opened(DEFAULT_STATE,b['registration_id']) as (_,books),sources.read_policy(False):
+    start=time.perf_counter()
+    package=field_scenarios.recommended_package(b,books,b['production']['conditional_forecast'])
+    print('package_seconds',time.perf_counter()-start,flush=True)
+Path('.agent/workbench-current.json').write_text(json.dumps(b,ensure_ascii=False),encoding='utf-8')
+Path('.agent/workbench-package.json').write_text(json.dumps(package,ensure_ascii=False),encoding='utf-8')
+print(json.dumps({k:package[k] for k in ('target_mcm_d','recommended_total_mcm_d','remaining_mcm_d','selected_forecasts')},ensure_ascii=True))
+print(json.dumps([{'field':a['field'],'case':a['case_id'],'priority':a['priority'],'change':a['change_mcm_d']} for a in package['allocations'].values()]))

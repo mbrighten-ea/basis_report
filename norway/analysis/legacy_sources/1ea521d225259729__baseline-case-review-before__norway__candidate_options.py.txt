@@ -1,0 +1,153 @@
+"""Optional ranked combinations and coverage, using the validated simulator.
+
+Discovery ranges are evidence bounds, not residual allocations. Only the modest
+illustrative packages use a partial-residual budget; broad coverage has no target.
+"""
+from copy import deepcopy
+
+from . import candidate_rules as rules
+
+
+def at_input(option, after, calculate, fields, diagnostics):
+    """Re-evaluate a point inside a discovered range, including field actuals."""
+    evaluation = option['field_evaluations'][0]
+    bounds = evaluation['adjustment_range']
+    if not bounds['minimum_manual_input'] - 1e-8 <= after <= bounds['maximum_manual_input'] + 1e-8:
+        return None
+    calculated = calculate([{'cell': option['changes'][0]['cell'], 'after': after}])
+    field = next(f for f in fields if f['column'] == evaluation['column'])
+    value = calculated['predicted_cells'][field['cell']]
+    assessment = evaluation['feasibility']
+    if value < assessment['minimum_forecast_mcm_d'] - 1e-8 or (
+            assessment['maximum_forecast_mcm_d'] is not None and value > assessment['maximum_forecast_mcm_d'] + 1e-8):
+        return None
+    remainder = rules.remaining(field, diagnostics, value)
+    required = remainder['field_remaining_days_rate_mcm_d']
+    limits = assessment['verified_operating_limits'] or {}
+    if required is not None and (required < 0 or (limits.get('evidence') and not rules.within_limits(required,limits))):
+        return None
+    result = deepcopy(option)
+    result.update(calculated)
+    result['field_evaluations'][0].update(proposed_output_mcm_d=value,
+        field_change_mcm_d=value-field['cached_mcm_d'], manual_adjustment=calculated['changes'][0], **remainder)
+    return result
+
+
+def capacity_fraction(existing, extra):
+    """Share verified facility headroom; unknown restrictions remain conditional."""
+    groups = {}
+    for evaluation, is_extra in [(e, False) for e in existing] + [(extra, True)]:
+        for check in evaluation['feasibility'].get('shared_capacity_checks', []):
+            item = groups.setdefault(rules.maintenance_key(check['asset']),
+                {'headroom': check['available_headroom_mcm_d'], 'used': 0., 'extra': 0.})
+            item['headroom'] = min(item['headroom'], check['available_headroom_mcm_d'])
+            item['extra' if is_extra else 'used'] += evaluation['field_change_mcm_d'] * check['field_response_mcm_d_per_mcm_d']
+    return min([1.] + [max(0., min(1., (g['headroom']-g['used']) / g['extra']))
+                      for g in groups.values() if g['extra'] > 0])
+
+
+def assemble(options, calculate, fields, diagnostics, residual, config, *, endpoint=False, budget=None):
+    """Single deterministic pass, no target solver. Every joint path is simulated."""
+    components, changes, evaluations = [], [], []
+    combined = calculate([])
+    direction = 1 if residual > 0 else -1
+    for original in options:
+        if not original.get('changes'):
+            continue
+        driver = original['changes'][0]
+        if any(c['cell'] == driver['cell'] for c in changes) or any(
+                e['column'] == original['field_evaluations'][0]['column'] for e in evaluations):
+            continue
+        option = original
+        if endpoint:
+            option = at_input(original, original['field_evaluations'][0]['adjustment_range']['endpoint_manual_input'],
+                              calculate, fields, diagnostics)
+        if option is None:
+            continue
+        fraction = capacity_fraction(evaluations, option['field_evaluations'][0])
+        if fraction <= 0:
+            continue
+        if fraction < 1:
+            c = option['changes'][0]
+            option = at_input(option, c['before'] + fraction*(c['after']-c['before']), calculate, fields, diagnostics)
+        if option is None:
+            continue
+        trial = calculate(changes + option['changes'])
+        increment = direction*(trial['gassco_change_mcm_d']-combined['gassco_change_mcm_d'])
+        if budget is not None and direction*trial['gassco_change_mcm_d'] > budget + 1e-8 and increment > 0:
+            available = max(0., budget-direction*combined['gassco_change_mcm_d'])
+            c = option['changes'][0]
+            option = at_input(option, c['before'] + min(1., available/increment)*(c['after']-c['before']),
+                              calculate, fields, diagnostics)
+            if option is None:
+                continue
+            trial = calculate(changes + option['changes'])
+            # Nonlinear paths use conservative halving, not an exact residual fit.
+            for _ in range(20):
+                if direction*trial['gassco_change_mcm_d'] <= budget + 1e-8:
+                    break
+                c = option['changes'][0]
+                option = at_input(option, (c['before']+c['after'])/2, calculate, fields, diagnostics)
+                if option is None:
+                    break
+                trial = calculate(changes + option['changes'])
+            if option is None or direction*trial['gassco_change_mcm_d'] > budget + 1e-8:
+                continue
+        incremental = direction*(trial['gassco_change_mcm_d']-combined['gassco_change_mcm_d'])
+        if incremental < config['minimum_effect_mcm_d'] or not rules.joint_capacity_supported(evaluations+option['field_evaluations']):
+            continue
+        components.append(option)
+        changes += option['changes']
+        evaluations += option['field_evaluations']
+        combined = trial
+    return combined, components, evaluations
+
+
+def combinations(options, calculate, fields, diagnostics, residual, config):
+    if not residual:
+        return [], None
+    packages = []
+    for kind, pool, endpoint, budget in (
+            ('Evidence-led', [s for s in options if s['priority']==1], False, config['residual_fraction']*abs(residual)),
+            ('Balanced', options, False, config['residual_fraction']*abs(residual)),
+            ('Broad-coverage', options, True, None)):
+        combined, components, evaluations = assemble(pool, calculate, fields, diagnostics, residual, config,
+                                                     endpoint=endpoint, budget=budget)
+        if not components:
+            continue
+        combined.update(label=kind, package_type=kind, rule_id='COMBINATION', priority=3, scenario_available=True,
+            recommendation_tier='optional comparison; analyst selection required', suggestion_only=True,
+            adjustment_outcome='Conditional candidate' if any(s['adjustment_outcome']=='Conditional candidate' for s in components) else 'Adjustment supported',
+            field_evaluations=evaluations,
+            evidence={'anchor': 'Evidence-sized independent ranges; broad coverage is a feasibility comparison, not a zero-residual recommendation',
+                'components': [{'label':s['label'], 'tier':s['recommendation_tier']} for s in components],
+                'interaction_mcm_d': combined['gassco_change_mcm_d']-sum(s['gassco_change_mcm_d'] for s in components),
+                'calculation': 'full joint downstream simulation with unique field controls and verified shared-capacity envelopes',
+                'residual_target': None, 'illustrative_budget_mcm_d': budget})
+        packages.append(combined)
+    supported, _, _ = assemble([s for s in options if s.get('adjustment_outcome')=='Adjustment supported'],
+        calculate, fields, diagnostics, residual, config, endpoint=True)
+    return packages, supported
+
+
+def coverage(scenarios, fields, residual, supported):
+    """Joint coverage comparisons; conditional increments are never approved gas."""
+    singles = [s for s in scenarios if s.get('priority', 3)<3]
+    broad = next((s for s in scenarios if s.get('package_type')=='Broad-coverage'), None)
+    total = broad['gassco_change_mcm_d'] if broad else 0.
+    supported_effect = supported['gassco_change_mcm_d'] if supported else 0.
+    direction = 1 if residual and residual > 0 else -1
+    return {'fields_screened':len(fields),
+        'eligible_controls':sum(f.get('candidate_diagnostics',{}).get('eligible',False) for f in fields),
+        'candidates_identified':len(singles),
+        'supported_candidates':sum(s.get('adjustment_outcome')=='Adjustment supported' for s in singles),
+        'conditional_candidates':sum(s.get('adjustment_outcome')=='Conditional candidate' for s in singles),
+        'contradicted_candidates':sum(s.get('adjustment_outcome')=='Adjustment contradicted' for s in singles),
+        'combinations_generated':len({tuple(sorted((c['cell'],round(c['after'],10)) for c in s['changes']))
+                                      for s in scenarios if s.get('package_type')}),
+        'residual_before_field_changes_mcm_d':residual,
+        'supported_coverage_mcm_d':supported_effect, 'including_conditional_coverage_mcm_d':total,
+        'conditional_increment_mcm_d':total-supported_effect,
+        'supported_capacity_shortfall_mcm_d':max(0.,abs(residual)-direction*supported_effect) if residual is not None else None,
+        'capacity_shortfall_mcm_d':max(0.,abs(residual)-direction*total) if residual is not None else None,
+        'interpretation':'Ranked, jointly simulated evidence envelope, not a guaranteed global maximum or automatic selection. Conditional opportunities require analyst review; no zero-residual target.'}

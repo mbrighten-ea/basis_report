@@ -1,0 +1,124 @@
+"""Small, evidence-anchored scenario set; arithmetic is not operational approval."""
+import math
+
+from . import maintenance, production
+from .formulas import evaluate, tree, Unverified
+from .workbooks import cell
+
+
+def simulate(book, row, changes, fields=None, deductions=None):
+    fields = fields if fields is not None else production.registry(book, row)
+    deductions = deductions if deductions is not None else []
+    baseline = production.aggregate_check(book, row)
+    if not baseline['verified']:
+        raise Unverified('Production baseline aggregate path does not reconcile')
+    overrides, inputs, predicted = {}, [], {}
+    for change in changes:
+        reference, value = change['cell'], change['after']
+        if reference in {x['cell'] for x in inputs} or not production.numeric(value):
+            raise ValueError('Duplicate or invalid scenario driver')
+        field = next((f for f in fields if f['cell'] == reference), None)
+        deduction = next((f for f in deductions if f['deduction_cell'] == reference), None)
+        if field and 'sensitivity_mcm_d_per_unit' in field:
+            one = production.simulate(book, row, field['column'], value)
+            address = f'{field["column"]}{row}'
+            if address in overrides:
+                raise ValueError('Overlapping field and maintenance changes')
+            overrides[address] = one['field_mcm_d']
+            inputs.extend(one['changes'])
+        elif deduction and deduction['verified'] and deduction['manual_driver_supported']:
+            address = reference.rsplit('!', 1)[1]
+            old = deduction['deduction_formula']
+            before, suffix = maintenance.manual_component(old)
+            formula = old[:suffix.start()] + f'{value:+.15g}'
+            effective, _ = maintenance.model_value(book, address, row, formula)
+            if effective < 0:
+                raise ValueError('Negative maintenance deduction')
+            net_address = deduction['net_cell'].rsplit('!', 1)[1]
+            if net_address in overrides:
+                raise ValueError('Overlapping field and maintenance changes')
+            overrides[net_address] = evaluate(tree(deduction['net_formula']),
+                lambda sn, a: effective if sn == production.SHEET and a == address else cell(book, sn, a), production.SHEET)
+            predicted[reference] = effective
+            inputs.append({'cell': reference, 'before': before, 'after': value,
+                           'before_formula': old, 'after_formula': formula})
+        else:
+            raise Unverified('Unsupported production driver; investigate before quantification')
+    after = production.downstream(book, row, overrides)
+    predicted.update({f'{production.SHEET}!{a}': v for a, v in {**after, **overrides}.items()})
+    return {'kind': 'production', 'changes': inputs, 'predicted_cells': predicted,
+        'gassco_mcm_d': after[f'HN{row}'], 'gassco_change_mcm_d': after[f'HN{row}'] - baseline['recalculated'][f'HN{row}'],
+        'verification': 'conditional current-month driver, field and downstream arithmetic verified; source/calibration caches frozen',
+        'operational_feasibility': 'requires analyst investigation; no independently confirmed remaining-month deliverability',
+        'status': 'proposed', 'applied': False, 'published': False}
+
+
+def generate(book, row, diagnostics, fields, evidence):
+    result = [{'kind': 'no-change', **diagnostics['no_change']}]
+    if not diagnostics['intervention_threshold_exceeded']:
+        return result
+    increasing = diagnostics['required_direction'] == 'increase'
+    deductions = evidence['field_maintenance']
+    single = []
+    for field in fields:
+        if 'sensitivity_mcm_d_per_unit' not in field or not field['affects_gassco']:
+            continue
+        history = [r['cached_mcm_d'] for r in field['history'] if r['cached_mcm_d'] >= 0]
+        if len(history) < 12:
+            continue
+        # History is a conditional model envelope, not a technical capacity or proven actuals.
+        anchor = maintenance.quantile(history, .75 if increasing else .25)
+        headroom = (anchor - field['cached_mcm_d']) * (1 if increasing else -1)
+        step = math.floor(max(headroom, 0) * 10) / 10
+        if step < .1:
+            continue
+        manual = field['manual_component_mcm_d']
+        # A reversal of a negative/positive offset is a distinct existing assumption to review.
+        if increasing and manual < 0 or not increasing and manual > 0:
+            step = min(step, abs(manual))
+        value = manual + step * (1 if increasing else -1)
+        single.append((field['field'], [{'cell': field['cell'], 'after': value}], {
+            'anchor': 'Prior 24 monthly cached outputs: lower/upper quartile, rounded conservatively to 0.1 mcm/d',
+            'history_count': len(history), 'historical_quartile_mcm_d': anchor,
+            'history_lifecycle': field['history_lifecycle'],
+            'maintenance': next((d for d in deductions if d['column'] == field['column']), None),
+            'constraint_status': field['operational_feasibility']}, 2))
+    for d in deductions:
+        difference = d['source_model_difference_mcm_d']
+        if increasing and d['verified'] and d['manual_driver_supported'] and production.numeric(difference) and difference > 0:
+            single.append((d['field'] + ' maintenance assumption',
+                [{'cell': d['deduction_cell'], 'after': d['manual_offset_mcm_d'] - difference}], {
+                'anchor': 'Align effective model deduction to the existing source assumption; review calibrated uplift and manual offset together',
+                'source_cell': d['source_cell'], 'source_mcm_d': d['source_assumption_mcm_d'],
+                'effective_mcm_d': d['effective_deduction_mcm_d'], 'evidence': d['evidence'],
+                'constraint_status': 'Historical uplift already included; this removes residual padding, not a newly available capacity claim'}, 1))
+    # Rank by evidence specificity, then modest intervention, rather than total field size or gap closure.
+    for label, changes, support, priority in single:
+        try:
+            scenario = simulate(book, row, changes, fields, deductions)
+        except (ValueError, TypeError, IndexError, ZeroDivisionError) as exc:
+            result.append({'label': label, 'verification': 'unverified', 'requires_investigation': str(exc)})
+            continue
+        scenario.update(label=label, evidence=support, priority=priority)
+        result.append(scenario)
+    quantified = [s for s in result if s.get('changes')]
+    quantified.sort(key=lambda s: (s['priority'], abs(s['gassco_change_mcm_d']), s['label']))
+    result = result[:1] + quantified + [s for s in result[1:] if not s.get('changes')]
+    if len(quantified) > 1:
+        # One bounded combination of independent evidence-sized changes, never a gap-fitting solver.
+        combination = simulate(book, row, [c for s in quantified for c in s['changes']], fields, deductions)
+        combination.update(label='Combined evidence-sized changes', evidence={'components': [s['label'] for s in quantified]},
+                           priority=3)
+        result.append(combination)
+    for scenario in result:
+        if 'gassco_mcm_d' not in scenario:
+            continue
+        residual = scenario['gassco_mcm_d'] - diagnostics['actual_mtd_mcm_d']
+        scenario.update(residual_mcm_d=residual, suggestion_only=True,
+            additional_remaining_days_rate_mcm_d=scenario['gassco_change_mcm_d'] * diagnostics['days_in_month'] /
+                diagnostics['remaining_days'] if diagnostics['remaining_days'] else None,
+            within_provisional_residual_range=diagnostics['policy']['residual_mcm_d'][0] <= abs(residual) <= diagnostics['policy']['residual_mcm_d'][1],
+            gates=['Confirm remaining-month deliverability, depletion and regulatory limits',
+                   'Review scheduled maintenance, overlapping plant outages and historical revision uncertainty',
+                   'Cached historical output is not independently verified actual production'])
+    return result

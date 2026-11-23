@@ -1,0 +1,18 @@
+"""Two bounded historical queries to distinguish revisions from date mismatch."""
+import sys, json
+from pathlib import Path
+from datetime import datetime, timezone
+ROOT=Path(__file__).resolve().parents[3]
+sys.path.insert(0,str(ROOT))
+from norway import sources
+from eod.extract import fetch
+OUT=Path(__file__).parent
+sid=r'teams\natural_gas\EU_dashboard\norwegian_imports_actual'
+queries=[dict(cutoff='2026-10-30T09:41:00',df='2026-10-29',dt='2026-10-29'),
+    dict(cutoff='2026-11-03T11:03:21',df='2026-11-01',dt='2026-11-02')]
+records=[]
+for request in queries:
+    result=fetch(sources.connection(),sid,request['cutoff'],request['df'],request['dt'])
+    records.append(dict(request=request,retrieved_at=datetime.now(timezone.utc).isoformat(),response=result))
+    print(request, result['points'])
+with (OUT/'revision-captures.json').open('x',encoding='utf-8') as f: json.dump(records,f,indent=2)

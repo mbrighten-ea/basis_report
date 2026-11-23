@@ -1,0 +1,84 @@
+﻿"""Read-only charts for the shared field evidence and active session scenario."""
+import pandas as pd
+import plotly.graph_objects as go
+from . import production, ui
+
+
+def monthly_chart(field, month, evaluation=None, analyst_value=None, months=24, package_value=None):
+    record=field.get('case_review') or evaluation
+    decision=(record or {}).get('decision',{})
+    independent=decision.get('suggested_forecast_mcm_d')
+    start=pd.Timestamp(month)-pd.DateOffset(months=months-1)
+    stop=pd.Timestamp(month)+pd.DateOffset(months=3)
+    rows=[r for r in field['profile_diagnostics']['history'] if start<=pd.Timestamp(r['month'])<=stop]
+    fig=go.Figure()
+    source=(record or {}).get('generated_evidence',{}).get('source',{})
+    reported=source.get('history',[{'month':r['month'],'mcm_d':r['observed_mcm_d']} for r in rows
+        if production.numeric(r.get('observed_mcm_d'))])
+    estimates=source.get('estimated_history',[])
+    for points,name,color,dash in ((reported,'Reported actuals',ui.NAVY,'solid'),
+            (estimates,'Estimated actuals','#B27313','dash')):
+        pts=[r for r in points if start<=pd.Timestamp(r['month'])<pd.Timestamp(month)]
+        if not pts: continue
+        fig.add_trace(go.Scatter(x=pd.to_datetime([r['month'] for r in pts]),y=[r['mcm_d'] for r in pts],
+            name=name,mode='lines+markers',line=dict(color=color,width=2,dash=dash),marker=dict(size=6),
+            customdata=[r.get('estimate_origin','Original reported field gas') for r in pts],
+            hovertemplate='%{x|%b %Y}: %{y:.6f} mcm/d<br>%{customdata}<extra>'+name+'</extra>'))
+    horizon=sorted((r for r in rows if r['month']>=month
+        and production.numeric(r.get('cached_mcm_d'))),key=lambda r:r['month'])
+    if not any(r['month']==month for r in horizon) and production.numeric(field['cached_mcm_d']):
+        horizon.append({'month':month,'cached_mcm_d':field['cached_mcm_d']})
+        horizon.sort(key=lambda r:r['month'])
+    fig.add_trace(go.Scatter(x=pd.to_datetime([r['month'] for r in horizon]),y=[r['cached_mcm_d'] for r in horizon],
+        name='Forecast',mode='lines+markers',line=dict(color=ui.BLUE,width=2),marker=dict(size=5),
+        hovertemplate='%{x|%b %Y}: %{y:.6f} mcm/d<extra>Original workbook forecast</extra>'))
+    endpoints=[]
+    for value,name,color,symbol in ((package_value,'Recommended forecast','#2A856C','square-open'),
+            (analyst_value,'Your forecast',ui.RED,'diamond')):
+        if not production.numeric(value): continue
+        coincident=next((p for p in endpoints if abs(p['value']-value)<1e-8),None)
+        if coincident: coincident['name']+=' / '+name
+        else: endpoints.append({'value':value,'name':name,'color':color,'symbol':symbol})
+    for point in endpoints:
+        fig.add_trace(go.Scatter(x=[pd.Timestamp(month)],y=[point['value']],name=point['name'],
+            mode='markers',marker=dict(color=point['color'],size=11,symbol=point['symbol']),
+            hovertemplate='%{x|%b %Y}: %{y:.6f} mcm/d<extra>'+point['name']+'</extra>'))
+    fig.add_vline(x=pd.Timestamp(month).timestamp()*1000,line_dash='dot',line_color='#8095A8')
+    fig.update_layout(height=385,margin=dict(l=8,r=12,t=15,b=50),yaxis_title='mcm/d',
+        legend=dict(orientation='h',y=-.23),hovermode='x unified')
+    fig.update_xaxes(tickformat='%b %Y',nticks=7)
+    return fig
+
+
+def adjustment_chart(field,record,row,selected):
+    current=field['cached_mcm_d']; fig=go.Figure()
+    if not production.numeric(current): return fig
+    decision=record['decision']; lower=decision['lower_review_mcm_d']; upper=decision['upper_review_mcm_d']
+    if production.numeric(lower) and production.numeric(upper):
+        fig.add_trace(go.Scatter(x=[lower-current,upper-current],y=['Possible forecast scenarios']*2,
+            mode='lines+markers',line=dict(color='#8095A8',width=7),name='Possible forecast scenarios'))
+    for value,label,color,symbol in ((0.,'Original forecast',ui.BLUE,'circle'),
+            ((row or {}).get('maximum_scenario_change_mcm_d'),'Maximum scenario change','#9157A5','diamond-open'),
+            ((row or {}).get('recommended_change_mcm_d'),'Recommended change','#2A856C','square'),
+            (selected-current if production.numeric(selected) else None,'Your selected change',ui.RED,'diamond')):
+        if production.numeric(value):
+            fig.add_trace(go.Scatter(x=[value],y=[label],name=label,mode='markers+text',text=[f'{value:+.3f}'],
+                textposition='top center',marker=dict(color=color,size=10,symbol=symbol),showlegend=False))
+    fig.add_vline(x=0,line_dash='dot',line_color=ui.BLUE)
+    fig.update_layout(height=255,margin=dict(l=5,r=20,t=25,b=35),xaxis_title='Change from workbook, full-month mcm/d',
+        yaxis=dict(autorange='reversed'),showlegend=False)
+    return fig
+
+
+def supporting_chart(record,month=None):
+    refs=record['generated_evidence']['operating']['references']
+    fig=go.Figure(go.Bar(x=[r['id'] for r in refs],y=[r['value_mcm_d'] for r in refs],
+        name='Historical net references',marker_color=ui.BLUE))
+    construction=record['generated_evidence']['construction']
+    baseline=next(c['forecast_mcm_d'] for c in record['decision']['cases'] if c['id']=='workbook')
+    if production.numeric(baseline): fig.add_hline(y=baseline,line_color=ui.RED,annotation_text='Workbook net forecast')
+    deduction=construction.get('explicit_deduction')
+    if deduction: fig.add_hline(y=deduction['gross_mcm_d'],line_dash='dot',line_color=ui.NAVY,annotation_text='Workbook underlying rate')
+    fig.update_layout(height=270,margin=dict(l=10,r=10,t=25,b=35),yaxis_title='mcm/d',showlegend=False)
+    return fig
+

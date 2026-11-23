@@ -1,0 +1,53 @@
+"""Analytical discovery is broader than implementable workbook controls."""
+import copy
+import unittest
+from norway import candidates,production,field_scenarios
+from norway.tests.test_candidates import fixture
+
+
+def discover(f,residual=4.):
+    return candidates.generate(f[0],100,f[2],f[1],f[3],{'difference_from_workbook_mcm_d':residual})
+
+
+class FieldReviewTests(unittest.TestCase):
+    def test_unsafe_profile_anomaly_is_reviewable_but_never_executable(self):
+        f=fixture(values=(6.,6.))
+        f[0]['sheets'][production.SHEET]['K100']['fill']={}
+        f[1][1].pop('sensitivity_mcm_d_per_unit',None)
+        f[1][1]['eligible_for_sensitivity']=False
+        original=copy.deepcopy(f[0])
+        result=discover(f)
+        analytical=[s for s in result if s.get('kind')=='production investigation']
+        self.assertEqual(len(analytical),1)
+        s=analytical[0]; self.assertFalse(s['scenario_available']); self.assertEqual(s['changes'],[])
+        self.assertEqual(s['rule_id'],'PROFILE_EXTREMUM')
+        self.assertEqual(s['gassco_change_mcm_d'],0.)
+        self.assertGreater(s['analytical_boundary_effect_mcm_d'],0.)
+        self.assertIn('investigation only',s['field_evaluations'][0]['reason_for_review'])
+        self.assertEqual(f[0],original)
+        first,second=field_scenarios.split_options(field_scenarios.catalogue(result))
+        self.assertEqual(len(first),1); self.assertEqual(len(second),1)
+        self.assertTrue(set(r['field_evaluations'][0]['column'] for r in first).isdisjoint(r['field_evaluations'][0]['column'] for r in second))
+        self.assertFalse(result[0]['candidate_coverage']['investigation_coverage_included'])
+
+    def test_both_directions_missing_history_and_binding_limits(self):
+        for current,residual in ((6.,4.),(14.,-4.)):
+            f=fixture(values=(current,)); f[1][0].pop('sensitivity_mcm_d_per_unit',None)
+            result=discover(f,residual)
+            singles=[s for s in result if s.get('kind')=='production investigation']
+            self.assertEqual(len(singles),1)
+            self.assertGreater(singles[0]['analytical_boundary_effect_mcm_d']*residual,0.)
+            f[1][0]['verified_operating_limits']={'maximum_mcm_d':current,'minimum_mcm_d':current,
+                'verified':True,'evidence':'Synthetic binding range','month':'2026-10','unit':'mcm/d'}
+            blocked=[s for s in discover(f,residual) if s.get('kind')=='production investigation']
+            self.assertEqual(blocked[0]['adjustment_outcome'],'Adjustment contradicted')
+            self.assertEqual(blocked[0]['field_evaluations'][0]['field_change_mcm_d'],0.)
+        f=fixture(values=(6.,),observations=False); f[1][0]['independent_accounting']=False
+        self.assertFalse([s for s in discover(f) if s.get('kind')=='production investigation'])
+
+    def test_packages_cannot_duplicate_recommended_fields_as_more_options(self):
+        f=fixture(values=(6.,6.)); result=discover(f)
+        first,second=field_scenarios.split_options(field_scenarios.catalogue(result))
+        self.assertEqual(len(first),2); self.assertEqual(second,[])
+        self.assertTrue(any(s.get('package_type')=='Broad-coverage' for s in result))
+        self.assertEqual(discover(f,0.)[0]['candidate_coverage']['analytical_review_candidates'],0)

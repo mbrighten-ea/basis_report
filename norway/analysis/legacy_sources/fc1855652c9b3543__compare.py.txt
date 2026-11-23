@@ -1,0 +1,28 @@
+"""Offline comparison receipt; no credentials or provider queries."""
+import sys, json, csv
+from pathlib import Path
+ROOT=Path(__file__).resolve().parents[3]
+sys.path.insert(0,str(ROOT))
+from norway.production_actuals import compare_tracking
+OUT=Path(__file__).parent
+capture=json.loads((OUT/'history-capture.json').read_text())
+vintages=json.loads((OUT/'revision-captures.json').read_text())
+revisions={}
+for record in vintages:
+    for label,value in record['response']['points'].items():
+        day=label[:10]
+        revisions[day]={'at_workbook_vintage':value,
+            'explanation':'Provider revision: Shooju @asof '+record['request']['cutoff']+' reproduces recorded workbook value'}
+observations=[{'date':label[:10],'actual_mcm_d':value} for label,value in capture['response']['points'].items()]
+result=compare_tracking(capture['workbook_rows'],observations,revisions=revisions)
+result.update(retrieved_at=capture['retrieved_at'],request=capture['request'],
+    source_fields=capture['response']['fields'],
+    precision_note='Tracking cached totals retain hundredths or finer floating-point sums; all matches are also within 1e-8 mcm/d, independent of display rounding.')
+lookup={r['date']:r for r in capture['workbook_rows']}
+with (OUT/'comparison.csv').open('x',newline='',encoding='utf-8') as f:
+    fields=['date','workbook_value','shooju_value','signed_difference','flag','explanation','cell','flows_sha256','registration','registered_at']
+    writer=csv.DictWriter(f,fieldnames=fields);writer.writeheader()
+    for row in result['rows']:
+        writer.writerow({**row,**{k:lookup[row['date']][k] for k in fields[6:]}})
+with (OUT/'alignment.json').open('x',encoding='utf-8') as f: json.dump(result,f,indent=2)
+print(json.dumps({k:v for k,v in result.items() if k not in ('rows','source_fields')}))

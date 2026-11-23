@@ -1,0 +1,35 @@
+"""Bounded read-only catalogue audit. Never prints connection settings."""
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT))
+from norway import sources
+OUT = Path(__file__).parent
+stamp = datetime.now(timezone.utc).isoformat()
+cutoff = stamp[:19]
+queries = [
+    ('gassco', r'sid:gassco\*', 100),
+    ('national', 'sid=("teams\\natural_gas\\EUR\\NO\\gassco_total","teams\\natural_gas\\EUR\\NO\\production_total","NPD\\monthly_total\\GAS - SALEABLE","teams\\natural_gas\\EUR\\ea_dashboard\\norwegian_imports_actual")', 6),
+    ('field', r'sid:npd\monthly_by_field\marketed_production* energy_product=natural_gas source_obj.aspect="Gas - saleable"', 5),
+]
+result = {'retrieved_at': stamp, 'query_cutoff': cutoff, 'requests': []}
+try:
+    conn = sources.connection()
+    for name, query, limit in queries:
+        request = {'name': name, 'query': query+'@asof:'+cutoff, 'max_series': limit}
+        try:
+            rows = list(conn.scroll(request['query'], fields=['*','meta.updated_at'], max_points=0, max_series=limit))
+            request['series'] = [{'sid': r['series_id'], 'fields': r.get('fields',{})} for r in rows]
+            request['at_limit'] = len(rows)==limit
+            print(name, 'series:', len(rows))
+        except Exception as exc:
+            request['error'] = type(exc).__name__
+            print(name, request['error'])
+        result['requests'].append(request)
+except Exception as exc:
+    result['error'] = type(exc).__name__
+    print('Connection unavailable:', result['error'])
+with (OUT/'catalogue.json').open('x', encoding='utf-8') as f:
+    json.dump(result, f, indent=2, default=str)

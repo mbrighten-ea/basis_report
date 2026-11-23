@@ -1,0 +1,63 @@
+"""One method selector shared by CLI, dashboard, scenarios and exports."""
+from functools import lru_cache
+import hashlib
+from pathlib import Path
+from . import case_review, field_case_adapter, field_knowledge, candidate_rules
+
+METHODS=('legacy','case-based')
+LABELS={'legacy':'Legacy field review (operational default)','case-based':'Construction cases (experimental)'}
+
+
+@lru_cache(maxsize=8)
+def _implementation(signature):
+    return hashlib.sha256(b''.join(Path(name).read_bytes() for name,_,_ in signature)).hexdigest()
+
+
+def implementation_identity():
+    folder=Path(__file__).parent
+    names=['case_review','field_case_adapter','field_construction','field_knowledge','review_methods',
+        'candidates','candidate_rules','candidate_options','production','formulas','profiles','maintenance']
+    paths=[folder/(name+'.py') for name in names]
+    return _implementation(tuple((str(p),p.stat().st_size,p.stat().st_mtime_ns) for p in paths))
+
+
+def selected(bundle):
+    return bundle.get('production',{}).get('field_method',{}).get('id','legacy')
+
+
+def identity(bundle):
+    method=bundle.get('production',{}).get('field_method')
+    return method or {'id':'legacy','version':candidate_rules.VERSION,'configuration':candidate_rules.DEFAULTS}
+
+
+def scope(bundle):
+    method=identity(bundle)
+    return ':'.join(str(method.get(k,'')) for k in ('id','version','configuration_identity','knowledge_identity','implementation_identity'))
+
+
+def activate(bundle,books,method='legacy',config=None,knowledge=None):
+    if method not in METHODS: raise ValueError('Unknown field review method')
+    current=selected(bundle)
+    if knowledge is None and current==method and (method=='legacy' or
+        identity(bundle).get('knowledge_identity')==field_knowledge.identity() and
+        identity(bundle).get('configuration_identity')==case_review.configuration_identity(config) and
+        identity(bundle).get('implementation_identity')==implementation_identity()):
+        return bundle
+    base=bundle.get('_legacy_review_bundle',bundle)
+    if method=='legacy' and current!='legacy' and '_legacy_review_bundle' not in bundle:
+        raise ValueError('Original legacy context is required; exported experimental outputs cannot be silently reinterpreted')
+    if method=='legacy': return base
+    context={'registration_id':base['registration_id'],'reporting_month':base['reporting_month'],
+        'as_of':base['requested_as_of'],'source_hashes':{k:v['sha256'] for k,v in base['sources'].items()}}
+    result=field_case_adapter.analyse(books['production'],base['validation']['production_row'],
+        base['production']['diagnostics'],base['production']['field_registry'],base['maintenance'],context,config,knowledge)
+    result['method']['implementation_identity']=implementation_identity()
+    return {**base,'_legacy_review_bundle':base,'configuration':{**base.get('configuration',{}),'field_method':result['method']},
+        'production':{**base['production'],'field_registry':result['fields'],'field_reviews':result['records'],
+            'field_method':result['method'],'source_coverage':result['source_coverage'],
+            'candidates':result['candidates'],'candidate_coverage':result['candidates'][0]['candidate_coverage'],
+            'candidate_selection':{'method':result['method'],'interpretation':'Construction-based cases; national residual never sizes independent targets'}}}
+
+
+def exportable(bundle):
+    return {k:v for k,v in bundle.items() if k!='_legacy_review_bundle'}

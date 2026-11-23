@@ -1,0 +1,24 @@
+import json
+from norway import history, review
+from norway.workbooks import DEFAULT_STATE, ROOT, opened
+
+with opened() as (_, books):
+    rows = []
+    for year in range(2021, 2027):
+        month = f'{year}-10'
+        try:
+            observations = review.daily_observations(books['flows'], month, month + '-31')
+            rows.append({'year': year, 'confirmed_cached_daily_rows': len(observations),
+                'first': observations[0]['date'] if observations else None,
+                'last': observations[-1]['date'] if observations else None})
+        except ValueError as exc:
+            rows.append({'year': year, 'reason': str(exc)})
+    with history.database(DEFAULT_STATE) as db:
+        b = json.loads(db.execute("SELECT payload FROM runs WHERE json_extract(payload,'$.maintenance.historical_additions.summary_supported')=1 ORDER BY rowid DESC LIMIT 1").fetchone()[0])
+    identifiers = [e for e in b['sid_lineage']['identifiers'] if e.get('frequency') == 'daily' and
+        any(s in e['identifier'].lower() for s in ['gassco', 'production', 'entsog'])]
+    report = {'tracking_coverage': rows,
+        'historical_event_attribution': b['maintenance']['historical_additions'].get('event_attribution'),
+        'candidate_actual_identifiers': [{k:e.get(k) for k in ['identifier','frequency','units','lifecycle','metadata_validation']} for e in identifiers][:25]}
+    (ROOT / '.agent/production-loss-investigation.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+    print(json.dumps(report, indent=2))

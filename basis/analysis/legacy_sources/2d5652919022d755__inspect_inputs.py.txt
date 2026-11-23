@@ -1,0 +1,72 @@
+"""Read-only targeted workbook evidence. Never calculates model errors."""
+from datetime import datetime
+import hashlib
+import json
+from pathlib import Path
+import re
+from zipfile import ZipFile
+import xml.etree.ElementTree as ET
+
+ROOT = Path(__file__).resolve().parents[2]
+OUT = Path(__file__).resolve().parent
+NS = {'s': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+
+
+def inspect(filename):
+    path = ROOT / 'excel_files' / filename
+    result = {'file': filename, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+              'modified_at_utc': datetime.fromtimestamp(path.stat().st_mtime).astimezone().isoformat()}
+    with ZipFile(path) as z:
+        strings = []
+        if 'xl/sharedStrings.xml' in z.namelist():
+            strings = [''.join(e.itertext()) for e in ET.fromstring(z.read('xl/sharedStrings.xml'))]
+        book = ET.fromstring(z.read('xl/workbook.xml'))
+        rels = {r.attrib['Id']: r.attrib['Target'] for r in ET.fromstring(z.read('xl/_rels/workbook.xml.rels'))}
+        result['sheets'] = [s.attrib['name'] for s in book.find('s:sheets', NS)]
+        result['defined_names'] = {e.attrib['name']: e.text for e in book.findall('s:definedNames/s:definedName', NS)
+                                   if re.search('model|regres|error|forecast|train', e.attrib['name'], re.I)}
+        result['evidence'] = {}
+        result['charts'] = []
+        for name in z.namelist():
+            if re.fullmatch(r'xl/charts/chart\d+.xml', name):
+                chart = ET.fromstring(z.read(name))
+                result['charts'].append({'part': name,
+                    'references': [e.text for e in chart.iter() if e.tag.endswith('}f')],
+                    'text': [e.text for e in chart.iter() if e.tag.endswith('}t')]})
+        for sheet in book.find('s:sheets', NS):
+            name = sheet.attrib['name']
+            wanted = (re.search(r'backtest|abs_error|regres|model|Basis report|^NBP$|^ZTP$|^Variables$', name, re.I)
+                      or name in ['Balance', 'Storage excl. Rough', 'StorageM', 'Supply sorted & forecasts',
+                                  'LNG chart', 'NCS chart', 'Continent flows'])
+            if not wanted:
+                continue
+            target = rels[sheet.attrib['{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id']]
+            target = target.lstrip('/') if target.startswith('/') else 'xl/' + target
+            cells = []
+            for c in ET.fromstring(z.read(target)).findall('.//s:sheetData/s:row/s:c', NS):
+                v = c.find('s:v', NS)
+                value = v.text if v is not None else None
+                if c.attrib.get('t') == 's' and value is not None:
+                    value = strings[int(value)]
+                elif c.attrib.get('t') == 'inlineStr':
+                    value = ''.join(c.find('s:is', NS).itertext())
+                f = c.find('s:f', NS)
+                if value is not None or f is not None:
+                    cells.append({'cell': c.attrib['r'], 'value': value,
+                                  **({'formula': f.text, 'formula_attributes': f.attrib} if f is not None else {})})
+            # Keep workbook evidence local; print only a small inventory below.
+            result['evidence'][name] = cells
+    return result
+
+
+files = ['Basis report master file.xlsx', 'Basis report master file MB_COPY.xlsx',
+         'SO - Belgian Balance.xlsx', 'SO - Belgian Balance NEW.xlsx', 'UK Gas balances MASTER NEW.xlsx']
+result = [inspect(f) for f in files]
+(OUT / 'workbook-evidence.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+for wb in result:
+    print(wb['file'], wb['sheets'])
+    for name, cells in wb['evidence'].items():
+        hits = [c for c in cells if re.search(r'LINEST|ridge|constrained|rolling|MAE|RMSE|coeff|intercept|regress|absolute error',
+                                             str(c.get('value', '')) + str(c.get('formula', '')), re.I)]
+        if hits:
+            print(name, json.dumps(hits[:16]))

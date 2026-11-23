@@ -1,0 +1,250 @@
+"""Review operations. Bounded maintenance-context loading lives in maintenance_loading."""
+from datetime import date, datetime, timezone
+import json
+import hashlib
+import uuid
+from zipfile import BadZipFile
+from xml.etree.ElementTree import ParseError
+
+from . import ENGINE_VERSION, history, review, reporting, performance
+from .workbooks import digest, ingest, opened, state_path
+
+
+def workbook_metadata():
+    """Cheap change hint only; page visits and explicit refresh still hash bytes."""
+    result = []
+    for path in (reporting.DEFAULT_PRODUCTION, reporting.DEFAULT_FLOWS):
+        stat = path.stat()
+        result.append((str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino))
+    return tuple(result)
+
+
+def validate_current_pair(books):
+    """Activation requires coherent dates, units and workbook-equivalent arithmetic."""
+    month, _, _ = reporting.select(books)
+    checks = review.validate(books, month)
+    required = {'production aggregate': checks['production_aggregate']['verified'],
+        'flows calculations': checks['flow_current']['verified'],
+        **{role+' day count': ok for role, ok in checks['day_counts'].items()},
+        **{role+' monthly volume': ok for role, ok in checks['monthly_volume_units'].items()}}
+    failed = [name for name, ok in required.items() if not ok]
+    if failed:
+        raise ValueError('Incompatible workbook pair or missing required cached values: '+', '.join(failed))
+
+
+@performance.timed('workbook.refresh')
+def current_workbooks(state, bundle=None, verified_hashes=None, *, verify_content=True):
+    """Hash current defaults on each visit; activate both or retain verified evidence.
+
+    The marker is the last successfully calculated default pair, never the newest
+    registration by timestamp. It also permits an explicitly reopened saved review
+    to survive ordinary reruns until the default files actually change.
+    """
+    # Dashboard callers may skip hashes only after comparing file metadata on an
+    # ordinary interaction. The default remains a full content check for callers.
+    if not verify_content and bundle and verified_hashes:
+        return bundle, verified_hashes, None, False
+    state = state_path(state)
+    marker = state / 'active_workbooks.json'
+    previous = json.loads(marker.read_text(encoding='utf-8')) if marker.exists() else None
+    hashes, role = {}, 'production'
+    try:
+        for role, path in (('production', reporting.DEFAULT_PRODUCTION), ('flows', reporting.DEFAULT_FLOWS)):
+            hashes[role] = digest(path)
+        if bundle and hashes==verified_hashes and bundle.get('code_version',{}).get('files_sha256'):
+            prior=bundle.get('calculation_fingerprint') or calculation_fingerprint(bundle['code_version'])
+            if prior!=calculation_fingerprint(review.code_version()):
+                # Same workbook bytes do not make a saved calculation current.
+                # Recalculate this context offline; retain the prior immutable run.
+                bundle=calculate(state,bundle['reporting_month'],bundle['requested_as_of'],bundle['registration_id'])
+        if bundle and hashes == verified_hashes:
+            return bundle, hashes, None, False
+        if previous and hashes == previous['hashes']:
+            if bundle and verified_hashes is not None:
+                return bundle, hashes, None, False
+            return calculate(state, None, None, previous['registration']), hashes, None, False
+        changed = [name for name in hashes if not previous or hashes[name] != previous['hashes'][name]]
+        role = ' and '.join(changed) or 'production/flows'
+        record = ingest(reporting.DEFAULT_PRODUCTION, reporting.DEFAULT_FLOWS, state,
+            validator=validate_current_pair)
+        # Catch replacements between fingerprinting and snapshot capture.
+        if hashes != {name: src['sha256'] for name, src in record['sources'].items()}:
+            raise ValueError('Files changed while loading; retry after copying finishes')
+        refreshed = calculate(state, None, None, record['id'])
+        # A coherent registration is not active until the entire review succeeds.
+        payload = {'hashes': hashes, 'registration': record['id']}
+        temporary = marker.with_name('active_workbooks-'+uuid.uuid4().hex+'.tmp')
+        temporary.write_text(json.dumps(payload), encoding='utf-8')
+        temporary.replace(marker)
+        return refreshed, hashes, None, bool(bundle and refreshed['registration_id'] != bundle['registration_id'])
+    except (OSError, ValueError, TypeError, KeyError, BadZipFile, ParseError, IndexError) as exc:
+        if isinstance(exc, OSError):
+            reason = 'file is missing, locked or unavailable during copying'
+        elif isinstance(exc, (BadZipFile, ParseError)):
+            reason = 'file is incomplete or is not a valid Excel workbook'
+        elif isinstance(exc, KeyError):
+            reason = f'missing expected worksheet or cell {exc}'
+        elif isinstance(exc, (TypeError, IndexError)):
+            reason = 'missing required cached values or incompatible worksheet layout'
+        else:
+            reason = str(exc)
+        warning = f'Could not activate {role} workbook: {reason}. '
+        if bundle is None and previous:
+            try:
+                bundle = calculate(state, None, None, previous['registration'])
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
+        elif bundle is None:
+            # Upgrade path: an earlier manually registered coherent pair can be
+            # shown with a warning, but cannot masquerade as current folder data.
+            for record in registrations(state):
+                try:
+                    with opened(state, record['id']) as (_, books):
+                        validate_current_pair(books)
+                    bundle = calculate(state, None, None, record['id'])
+                    break
+                except (OSError, ValueError, TypeError, KeyError):
+                    continue
+        warning += ('Showing the last verified snapshot; current folder contents are not active.' if bundle else
+            'No verified workbook context is available. Check the files and reload.')
+        return bundle, verified_hashes, warning, False
+
+
+def source_revision(state):
+    """Immutable capture inventory; edits/new source vintages invalidate reuse."""
+    folder=state_path(state)/'source_cache'
+    entries=[(p.relative_to(folder).as_posix(),p.stat().st_size,p.stat().st_mtime_ns)
+             for p in sorted(folder.rglob('*.json'))] if folder.exists() else []
+    return hashlib.sha256(json.dumps(entries,separators=(',',':')).encode()).hexdigest()
+
+
+def calculation_fingerprint(code):
+    return hashlib.sha256(json.dumps(code['files_sha256'],sort_keys=True).encode()).hexdigest()
+
+
+def reusable(state, registration, month, as_of):
+    fingerprint=calculation_fingerprint(review.code_version())
+    with history.database(state) as db:
+        row=db.execute('''SELECT payload FROM runs WHERE
+            json_extract(payload,'$.registration_id')=? AND json_extract(payload,'$.reporting_month')=?
+            AND json_extract(payload,'$.requested_as_of')=? AND json_extract(payload,'$.workflow_version')=?
+            AND json_extract(payload,'$.calculation_fingerprint')=? AND json_extract(payload,'$.source_cache_revision')=?
+            AND json_type(payload,'$.source_run_id') IS NULL ORDER BY rowid DESC LIMIT 1''',
+            (registration,month,as_of,reporting.VERSION,fingerprint,source_revision(state))).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+@performance.timed('review.calculate')
+def calculate(state, month, as_of, registration=None, *, live=False):
+    if not live:
+        if not month or not as_of or not registration:
+            with opened(state,registration) as (record,books):
+                month,as_of,_=reporting.select(books,month,as_of)
+                registration=record['id']
+        if prior:=reusable(state,registration,month,as_of):
+            return prior
+    bundle = review.analyse(state, month, as_of, registration, live=live, force=live)
+    bundle['calculation_fingerprint']=calculation_fingerprint(bundle['code_version'])
+    bundle['source_cache_revision']=source_revision(state)
+    history.save_run(state, bundle)
+    return bundle
+
+
+def initial(state):
+    """Reuse the last compatible run. First calculation is always workbook-only."""
+    with opened(state) as (record, books):
+        registration = record['id']
+        month, as_of, _ = reporting.select(books)
+    if prior:=reusable(state,registration,month,as_of):
+        return prior
+    return calculate(state, month, as_of, registration)
+
+
+def register_inputs(state, production_path, flows_path, month=None, as_of=None):
+    try:
+        record = ingest(production_path, flows_path, state, force=False)
+    except (BadZipFile,ParseError,KeyError) as exc:
+        raise ValueError('Incompatible workbook file: expected a valid production/flows .xlsx model ('+str(exc)+')') from None
+    return calculate(state, month, as_of, record['id'])
+
+
+def update_external(state, bundle):
+    return calculate(state, bundle['reporting_month'], bundle['requested_as_of'], bundle['registration_id'], live=True)
+
+
+def change_period(state, bundle, month, as_of):
+    return calculate(state, month, as_of, bundle['registration_id'] if bundle else None)
+
+
+def reset_dates(state, bundle):
+    return calculate(state, None, None, bundle['registration_id'])
+
+
+def registrations(state):
+    return [json.loads(p.read_text(encoding='utf-8')) for p in
+            sorted((state_path(state)/'registrations').glob('*.json'),key=lambda p:p.stat().st_mtime_ns,reverse=True)]
+
+
+def select_snapshot(state, registration):
+    return calculate(state, None, None, registration)
+
+
+def reopen_scenario(state, identifier):
+    """Explicitly return to a draft's source/date context; never transplant it."""
+    from . import candidates, flows, review_methods
+    proposal, original = history.proposal(state,identifier)
+    with opened(state,original['registration_id']) as (_,books):
+        method=proposal.get('field_method',original.get('production',{}).get('field_method',{'id':'legacy'}))
+        # This function is called only by explicit reapplication. Saved source
+        # and maintenance captures remain the evidence origin. Retired method
+        # outputs are readable records, never calculators or current targets.
+        bundle=review_methods.activate(original,books)
+        if proposal['kind']=='production':
+            from . import field_scenarios
+            options=field_scenarios.catalogue(bundle['production']['candidates'])
+            model={'simulation':proposal}
+            field_scenarios.restore_choices(model,bundle,options)
+            scenario=field_scenarios.simulate_choices(bundle,books,model['field_choices'],options)
+            if proposal.get('field_workspace'):
+                scenario['field_workspace']=field_scenarios.workspace_export(model)
+            if proposal.get('maintenance_scenario'):
+                scenario['maintenance_scenario']=proposal['maintenance_scenario']
+            scenario['historical_method']=method
+        elif proposal['kind']=='flows':
+            scenario=flows.simulate(books['flows'],bundle['validation']['flows_row'],proposal['controls'])
+        else:
+            scenario=dict(proposal)
+    scenario.update(label=proposal.get('label','Saved scenario'),source_proposal_id=identifier,applied=False,published=False)
+    return bundle,scenario
+
+
+def external_expired(bundle):
+    records = bundle['maintenance'].get('retrieval_evidence', []) + [bundle['prices'],
+        bundle['source_freshness'].get('published_production', {})]
+    now = datetime.now(timezone.utc)
+    return any(r.get('available') and r.get('ttl_seconds') is not None and r.get('retrieved_at') and
+        (now - datetime.fromisoformat(r['retrieved_at'])).total_seconds() > r['ttl_seconds'] for r in records)
+
+
+def save_scenario(state, bundle, scenario, label):
+    # initial() may reuse a run; calculate() has already persisted new ones.
+    from .workbooks import now
+    from . import review_methods
+    return history.propose(state, bundle['run_id'], {**scenario, 'label': label,
+        'reporting_month': bundle['reporting_month'], 'registration_id': bundle['registration_id'],
+        'requested_as_of':bundle['requested_as_of'], 'data_as_of':bundle['data_as_of'],
+        'field_method':review_methods.identity(bundle),
+        'source_hashes': {role: source['sha256'] for role, source in bundle['sources'].items()},
+        'created_at': now(), 'applied': False, 'published': False})
+
+
+def comparable_flows(state, bundle):
+    saved = []
+    for scenario in history.proposals(state)[-50:]:
+        if scenario['kind'] != 'flows' or not scenario.get('outputs'):
+            continue
+        _, run = history.proposal(state, scenario['proposal_id'])
+        if (run.get('registration_id') == bundle['registration_id'] and run.get('reporting_month') == bundle['reporting_month']
+                and run.get('requested_as_of') == bundle['requested_as_of']):
+            saved.append(scenario)
+    return saved[-10:]

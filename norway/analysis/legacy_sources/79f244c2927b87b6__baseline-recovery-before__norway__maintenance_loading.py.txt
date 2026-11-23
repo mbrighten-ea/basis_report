@@ -1,0 +1,88 @@
+"""Bounded, read-only loading of maintenance evidence for an active review.
+
+One attempt per source/date context in a dashboard session. Navigation and failed
+reruns cannot start a request loop; an explicit retry is available on failure.
+"""
+from . import maintenance, sources, performance
+from .workbooks import opened
+
+VERSION = 'maintenance-load-4'
+
+
+def context_key(bundle):
+    return (VERSION, bundle['registration_id'], bundle['reporting_month'], bundle['requested_as_of'])
+
+
+def refresh_fields(state,bundle):
+    """Two bounded direct reads via existing adapters; no estimator/history refresh.
+
+    The monthly model assumptions and event catalogue have different quantities.
+    Both keep existing immutable cache identities and historical cutoffs.
+    """
+    from datetime import datetime,timezone
+    month=bundle['reporting_month']
+    cutoff=min(bundle['requested_as_of']+'T23:59:59',datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S'))
+    with opened(state,bundle['registration_id']) as (_,books),sources.read_policy(True):
+        ids=sorted({m['sid'] for m in maintenance.workbook_sources(books['production']).values()})
+        if len(ids)>40: raise ValueError('Field maintenance request exceeds the reviewed 40-series bound')
+        result=sources.cached_read(state,'operational',{'reader':maintenance.SCHEMA,'kind':'monthly',
+            'month':month,'as_of_day':cutoff[:10]},
+            lambda:maintenance.read_many(sources.connection(),ids,month,cutoff,True),True)
+        events=maintenance.events(state,month,cutoff,True)
+        from . import site_impacts
+        site=site_impacts.capture(state,month,cutoff,(events.get('data') or {}).get('events',[]),False)
+    return {'monthly':{k:v for k,v in result.items() if k!='data'},
+        'events':{k:v for k,v in events.items() if k!='data'},
+        'site':{k:v for k,v in site.items() if k!='data'},'series_requested':len(ids),'cutoff':cutoff}
+
+
+def missing(bundle):
+    if not bundle['production']['diagnostics']['remaining_days']:
+        return []
+    evidence = bundle['maintenance']
+    gaps = []
+    if evidence.get('remaining_scheduled_mean_mcm_d') is None:
+        gaps.append('known future schedule')
+    if not evidence.get('selected_forecast', {}).get('new_unplanned', {}).get('supported'):
+        gaps.append('additional unplanned forecast')
+    if not evidence.get('events', {}).get('available'):
+        gaps.append('known event details')
+    if not evidence.get('site_impact',{}).get('source_available'):
+        gaps.append('site capacity records')
+    if any(d.get('source_sid') and not d.get('latest_operational') for d in evidence.get('field_maintenance',[])):
+        gaps.append('field maintenance sources')
+    return gaps
+
+
+@performance.timed('maintenance.load')
+def load(state, bundle, *, force=False):
+    """Capture maintenance only; leave workbook selection and other feeds alone.
+
+    Historical successes are immutable and reused. Missing histories are queried
+    at the selected origin/outcome cutoffs, never at today's information cutoff.
+    The subsequent offline review recalculates the whole dependency chain.
+    """
+    from . import ui_session
+    if missing(bundle)==['field maintenance sources']:
+        refresh_fields(state,bundle)
+        return ui_session.calculate(state,bundle['reporting_month'],bundle['requested_as_of'],bundle['registration_id'])
+    month, cutoff = bundle['reporting_month'], bundle['requested_as_of']
+    remaining = bundle['production']['diagnostics']['remaining_days']
+    if not remaining:
+        return bundle
+    with opened(state, bundle['registration_id']) as (_, books), sources.read_policy(True):
+        evidence=maintenance.analyse(state, books['production'], bundle['validation']['production_row'],
+                            month, cutoff, live=True, force=force)
+        maintenance.historical_forecast_data(state, month, cutoff, remaining, force=False)
+        from . import site_impacts
+        site_impacts.capture(state,month,cutoff+'T23:59:59',(evidence['events'].get('data') or {}).get('events',[]),force)
+    return ui_session.calculate(state, month, cutoff, bundle['registration_id'])
+
+
+def ensure(state, bundle, attempts, *, retry=False, loader=None):
+    """Attempt once, including failures. Caller owns the per-session attempt set."""
+    key = context_key(bundle)
+    if not missing(bundle) or key in attempts and not retry:
+        return bundle
+    attempts.add(key)  # Mark before I/O, so an exception cannot cause a rerun loop.
+    return (loader or load)(state, bundle, force=retry)

@@ -1,0 +1,24 @@
+"""Method selection through the existing CLI; command tests never persist reviews."""
+from contextlib import redirect_stdout
+import io
+import json
+import unittest
+from unittest.mock import patch
+
+from norway.__main__ import main,parser
+
+
+class CaseCliTests(unittest.TestCase):
+    def test_default_stays_legacy(self):
+        self.assertEqual(parser().parse_args(['analyse']).field_method,'legacy')
+
+    def test_selected_method_reaches_the_shared_calculation_and_output(self):
+        bundle={'run_id':'synthetic','production':{'field_method':{'id':'case-based'},'field_reviews':[{'column':'J','decision':{'suggested_change_mcm_d':None}}]}}
+        output=io.StringIO()
+        with patch('norway.review.analyse',return_value=bundle) as analyse, \
+             patch('norway.history.save_run') as save,redirect_stdout(output):
+            self.assertEqual(main(['analyse','--field-method','case-based']),0)
+        self.assertEqual(analyse.call_args.kwargs['field_method'],'case-based')
+        self.assertEqual(json.loads(output.getvalue()),bundle)
+        self.assertIsNone(json.loads(output.getvalue())['production']['field_reviews'][0]['decision']['suggested_change_mcm_d'])
+        save.assert_called_once()

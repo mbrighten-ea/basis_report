@@ -1,0 +1,30 @@
+"""Read-only baseline and bounded local source inventory for this implementation."""
+import json
+import sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT))
+from norway.analysis.forecast_decision_validation.run import safety_snapshot
+
+OUT = Path(__file__).parent
+if not (OUT / 'before.json').exists():
+    (OUT / 'before.json').write_text(json.dumps(safety_snapshot(), indent=2), encoding='utf-8')
+    for p in (ROOT / 'norway').glob('*.py'):
+        dest = OUT / 'before_code' / p.name
+        dest.parent.mkdir(exist_ok=True)
+        dest.write_bytes(p.read_bytes())
+
+bundle = json.loads((ROOT / 'outputs/norway_screen_review/20261102-01/final-bundle.json').read_text(encoding='utf-8'))
+entries = bundle['sid_lineage']['identifiers']
+rows = [e for e in entries if any(r['direction']=='input' and
+    (r['cell'].startswith(('Tracking!', 'NPD_raw!')) or 'production' in e['identifier'].lower())
+    for r in e['references'])]
+(OUT / 'local-sources.json').write_text(json.dumps(rows, indent=2), encoding='utf-8')
+print('Baseline recorded; input source candidates:', len(rows))
+for e in rows:
+    print(e['identifier'], e.get('metadata'), [r['cell'] for r in e['references']][:5])
+print('All identifiers:', len(entries))
+for e in entries:
+    if any(t in e['identifier'].lower() for t in ('gassco', 'npd', 'sodir', 'production', 'flow')):
+        print(e['identifier'], [r['cell'] for r in e['references']][:3])

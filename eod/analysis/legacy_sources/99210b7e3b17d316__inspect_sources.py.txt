@@ -1,0 +1,27 @@
+import json
+import os
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from eod import extract as e
+
+e.load_dotenv(e.ROOT / '.env' if (e.ROOT / '.env').exists() else Path.home() / '.env')
+conn = e.shooju.Connection(server=os.environ['SHOOJU_SERVER'], user=os.environ['SHOOJU_USER'],
+                         api_key=os.environ['SHOOJU_KEY'])
+prefix = 'teams\\ea_qa\\quant_options\\dealers\\TTF\\'
+names = [f'dealer_gamma_exposure_m{i}' for i in range(1, 5)]
+names += [f'dealer_gamma_exposure_{part}_m1' for part in ('downside', 'upside', 'imbalance')]
+names += ['dealer_hedging_flow_aggregated\\' + direction + '_' + str(move)
+          for direction in ('down', 'up') for move in (1, 2, 3, 4, '1sigma')]
+cutoff = e.datetime.now(e.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S') if '--current' in sys.argv else '2026-11-06T23:59:59'
+records = {}
+for name in names:
+    try:
+        record = e.fetch(conn, prefix + name, cutoff, '2026-11-02', '2026-11-09')
+        records[name] = record
+        print(json.dumps({'name': name, 'cutoff': cutoff, 'tenor': record['fields'].get('current_tenor'), 'points': record['points']}, default=str), flush=True)
+    except Exception as exc:
+        print(name, type(exc).__name__, flush=True)
+filename = 'source_current.json' if '--current' in sys.argv else 'source_probe.json'
+Path('.agent/dealer_gamma', filename).write_text(json.dumps(records, default=str), encoding='utf-8')

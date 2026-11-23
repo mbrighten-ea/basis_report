@@ -1,0 +1,123 @@
+"""Read-only investigation of field history and deterministic candidate evidence."""
+import pandas as pd
+import streamlit as st
+
+from norway import field_evidence, field_scenarios, performance, production, ui
+
+
+def remember_field():
+    st.session_state['inspection_column'] = st.session_state['_inspect_field']
+
+
+def limitations(field, evaluation):
+    messages = []
+    if evaluation:
+        feasibility = evaluation.get('feasibility', {})
+        messages.extend(feasibility.get('uncertainties', []))
+        messages.extend(feasibility.get('conflicting_evidence', []))
+    if not field.get('verified_operating_limits'):
+        messages.append('Historical ranges are statistical; technical capacity and shared-facility headroom are unverified.')
+    return list(dict.fromkeys(str(message) for message in messages))
+
+
+@performance.timed('field.profile')
+def main():
+    st.header('Fields')
+    _, bundle, books = ui.context()
+    expectation = ui.production_outlook(bundle)['scenario_outlook']
+    options = field_scenarios.catalogue(field_scenarios.screen(bundle, books, expectation))
+    fields = {field['column']:field for field in bundle['production']['field_registry']
+        if field.get('profile_diagnostics', {}).get('history')}
+    if not fields:
+        st.caption('No comparable monthly field history is available in this snapshot.')
+        st.page_link(str(ui.ROOT/'norway/production_page.py'),label='Return to Production')
+        return
+    columns = sorted(fields, key=lambda column:fields[column]['field'])
+    selected = st.session_state.get('inspection_column')
+    if selected not in fields:
+        selected = columns[0]
+    if st.session_state.get('_inspect_field') not in fields:
+        st.session_state['_inspect_field'] = selected
+    left, right = st.columns([4,1])
+    column = left.selectbox('Field',columns,format_func=lambda value:fields[value]['field'].title(),
+        key='_inspect_field',on_change=remember_field)
+    st.session_state['inspection_column'] = column
+    right.page_link(str(ui.ROOT/'norway/production_page.py'),label='Return to Production')
+    field, option = fields[column], options.get(column)
+    evaluation = option['field_evaluations'][0] if option else None
+    original = field['cached_mcm_d']
+    if evaluation:
+        suggested = evaluation['proposed_output_mcm_d']
+        st.markdown(f'**{field["field"].title()}** · Workbook **{original:.4f}** · Suggested **{suggested:.4f}** '
+            f'· Change **{suggested-original:+.4f} mcm/d**')
+        status = evaluation.get('adjustment_outcome',option.get('adjustment_outcome','Conditional'))
+        st.caption(field_evidence.RULE_LABELS.get(evaluation['rule_id'],evaluation['rule_id'])+' · '+status)
+        st.caption(evaluation['reason_for_review'])
+    else:
+        st.markdown(f'**{field["field"].title()}** · Workbook **{original:.4f} mcm/d** · No active recommendation')
+    deduction = field.get('maintenance') or {}
+    safe = 'sensitivity_mcm_d_per_unit' in field or bool(deduction.get('verified') and deduction.get('manual_driver_supported'))
+    control = 'Verified control' if safe else 'Control unverified'
+    eligibility = 'Eligible for simulation on Production' if option and field_scenarios.executable(option) else 'Investigation only'
+    st.caption(control+' · '+eligibility+'. A safe control does not establish physical deliverability.')
+    diagnostic = field['profile_diagnostics']
+    actuals = [row for row in diagnostic['history'] if production.numeric(row.get('observed_mcm_d'))]
+    latest = max((row['month'] for row in actuals),default=None)
+    st.caption('Latest confirmed field actual: '+(pd.Timestamp(latest).strftime('%B %Y') if latest else 'unavailable')+
+        '. Monthly rates use the workbook’s established source conversion to mcm/d.')
+    if not diagnostic.get('observation_boundary',{}).get('publication_timestamp'):
+        st.caption('Monthly source caches reconcile arithmetically; their publication vintage is unverified.')
+    months = 24
+    if any(pd.Timestamp(row['month'])<pd.Timestamp(bundle['reporting_month'])-pd.DateOffset(months=23) for row in actuals):
+        show_all = st.checkbox('Show all available history',key='_inspect_long_history')
+        if show_all:
+            first = pd.Timestamp(min(row['month'] for row in actuals))
+            current = pd.Timestamp(bundle['reporting_month'])
+            months = (current.year-first.year)*12+current.month-first.month+1
+    analyst = ui.draft(bundle).get('active_fields',{}).get(column)
+    ui.plot(field_evidence.monthly_chart(field,bundle['reporting_month'],evaluation,analyst,months),
+        'Monthly realised field production, workbook forecast, suggested revision and highlighted rule evidence')
+    evidence = field_evidence.observations(evaluation,field)
+    if evidence:
+        st.caption('Open diamonds identify observations retained by the candidate rule; the other actuals provide context.')
+    supporting = field_evidence.supporting_chart(evaluation,bundle['reporting_month'])
+    if supporting is not None:
+        ui.plot(supporting,'Saved evidence and screening points behind the selected field recommendation')
+        metrics = evaluation['source_metrics']
+        recent = metrics.get('recent_observations',[])
+        if recent:
+            st.caption('Recent median inputs: '+', '.join(row['month'] for row in recent)+
+                '. The screened anchor may also be limited by workbook model scale.')
+            if metrics.get('basis','').startswith('recent interquartile'):
+                st.caption('The recent median opposes this adjustment. Its direction uses the intersected IQR and trend/seasonal screening range.')
+    if evaluation:
+        steps, note = field_evidence.sizing_steps(field,evaluation)
+        st.markdown('### Why was this adjustment suggested?')
+        st.markdown('\n'.join('- '+line for line in field_evidence.sizing_explanation(field,evaluation,steps,note)))
+        st.markdown('### How the suggestion was sized')
+        frame=pd.DataFrame(steps)[['Stage','Step','Value','Unit','Meaning']]
+        # Show the stage once per group; every underlying calculation row remains.
+        frame.loc[frame['Stage'].eq(frame['Stage'].shift()),'Stage']=''
+        st.dataframe(frame.style.set_properties(subset=['Stage'],**{'font-weight':'600','color':ui.NAVY}),
+            hide_index=True,row_height=44,height=min(820,38+44*len(frame)),column_config={
+            'Stage':st.column_config.TextColumn(width=180),
+            'Value':st.column_config.NumberColumn(format='%.6f',width=130),
+            'Meaning':st.column_config.TextColumn(width='large')},
+            alt='Exact saved inputs and reconstructed sizing fractions')
+        if note:
+            st.caption(note)
+    else:
+        st.caption('No current rule produced a directional recommendation. History remains available for investigation.')
+    for message in limitations(field,evaluation):
+        st.caption(message)
+    with st.expander('Evidence and methodology'):
+        if evidence:
+            st.dataframe(pd.DataFrame(evidence),hide_index=True,column_config={
+                'mcm_d':st.column_config.NumberColumn('Rule input (mcm/d)',format='%.6f'),
+                'actual_mcm_d':st.column_config.NumberColumn('Realised (mcm/d)',format='%.6f')})
+        st.json({'candidate':evaluation,'screening':field.get('candidate_diagnostics',{}),
+            'observation_boundary':diagnostic.get('observation_boundary',{})},expanded=False)
+
+
+if __name__ == '__main__':
+    main()

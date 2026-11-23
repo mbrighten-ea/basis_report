@@ -1,0 +1,51 @@
+"""Inspection of the shared case object; all scenario editing stays on Production."""
+import pandas as pd
+import streamlit as st
+
+from . import field_evidence, production, ui
+
+
+def rate(value):
+    return f'{value:.4f}' if production.numeric(value) else 'Not established'
+
+
+def details(field,record,bundle,analyst=None):
+    generated=record['generated_evidence']; d=record['decision']; construction=generated['construction']
+    st.caption('Construction cases (experimental) · '+record['method'])
+    st.markdown(f"**{field['field'].title()}** · Workbook **{rate(field['cached_mcm_d'])}** · Suggested **{rate(d['suggested_forecast_mcm_d'])} mcm/d**")
+    st.caption(d['status']+' · '+d['execution_status'])
+    ui.plot(field_evidence.monthly_chart(field,bundle['reporting_month'],None,analyst),
+        'Raw monthly field gas, modelled helper history and current workbook forecast; publication vintages may be unverified')
+    st.markdown('### What creates the forecast?')
+    st.write(construction['forecast_construction']+'; '+construction['maintenance_mechanism']+'.')
+    deduction=construction.get('explicit_deduction')
+    if deduction:
+        st.caption(f"Underlying {deduction['gross_mcm_d']:.4f} − effective deduction {deduction['effective_deduction_mcm_d']:.4f} mcm/d. Active branch: {construction['active_maintenance_branch']}. Existing deduction offset {deduction['manual_offset_mcm_d']:+.4f} is included once.")
+    else:
+        st.caption(f"Existing manual component {construction['existing_manual_mcm_d']:+.4f} mcm/d is retained unless a named case explicitly replaces it.")
+    st.markdown('### Which evidence agrees or disagrees?')
+    refs=generated['operating']['references']
+    if refs:
+        st.dataframe(pd.DataFrame([{'Reference':r['id'],'Rate (mcm/d)':r['value_mcm_d'],
+            'Months':', '.join(r['months'])} for r in refs]),hide_index=True,
+            alt='Competing latest-value, median and robust trend references; no additive score')
+    for message in generated['scope_issues']+generated['counter_evidence']:
+        st.caption(message)
+    for fact in record['curated_context']:
+        st.caption(fact['id']+' · '+fact['published_at']+' · '+fact['text'])
+    st.markdown('### Which assumption changes?')
+    st.write(d['reason'])
+    if d['cases']:
+        st.dataframe(pd.DataFrame([{'Case':c['id'],'Type':c['kind'],'Forecast (mcm/d)':c['forecast_mcm_d'],
+            'Execution':c.get('execution_status','Investigation only'),
+            'Replaced assumption':c['assumption_replaced'],'Counter-evidence':'; '.join(c['counter_evidence'])}
+            for c in d['cases']]),hide_index=True,alt='Named internally consistent alternatives; workbook baseline always retained')
+    st.markdown('### What follows and what limits it?')
+    st.caption(f"Suggested change: {rate(d['suggested_change_mcm_d'])}; review cases {rate(d['lower_review_mcm_d'])} to {rate(d['upper_review_mcm_d'])} mcm/d. These are analytical alternatives, not physical maxima.")
+    bounds=d['executable_control_range']
+    st.caption(f"Existing executable control range: {rate(bounds['minimum_forecast_mcm_d'])} to {rate(bounds['maximum_forecast_mcm_d'])} mcm/d." if bounds else 'Executable input mapping is unverified; numerical cases remain investigative.')
+    st.caption('Physical limit: '+('See compatible evidence in the technical record.' if d['physical_limit'] else 'Not established; shared headroom remains conditional.'))
+    st.caption('Full-month rates; aggregate nominations do not establish field MTD or remaining-day deliverability. Aggregate unplanned allowance and its conversion remain separate.')
+    if d['findings']: st.caption('Linked findings: '+', '.join(d['findings']))
+    with st.expander('Technical calculation and evidence'):
+        st.json(record,expanded=False)

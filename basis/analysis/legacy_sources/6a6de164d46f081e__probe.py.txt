@@ -1,0 +1,20 @@
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from basis.extract import *
+
+load_dotenv(ROOT / '.env' if (ROOT / '.env').exists() else Path.home() / '.env')
+conn = shooju.Connection(server=os.environ['SHOOJU_SERVER'], user=os.environ['SHOOJU_USER'], api_key=os.environ['SHOOJU_KEY'])
+evidence = {}
+for origin in ['2026-11-09', '2026-10-19']:
+    evidence[origin] = {}
+    for name, sid, unit, sign in SERIES[:2]:
+        values, fields = read(conn, f'sid="{sid}"', origin, '2027-01-01', '2027-03-31')
+        evidence[origin][name] = {'values': {str(k): v for k,v in values.items()}, 'fields': fields}
+    evidence[origin]['reported_dates'] = {sid: conn.get_reported_dates(series_query=f'sid="{sid}"', df=date(2026, 8, 1), dt=datetime.fromisoformat(origin+'T23:59:59+00:00'), mode='all') for _, sid, _, _ in SERIES[:2]}
+query = ' OR '.join(f'sid:Argus\\Prices\\{n}*' for n in ['2509506','2509606','1107306','1107906'])
+rows = list(conn.scroll('('+query+')@asof:2026-11-06T23:59:59', fields=['*'], df='2026-11-06', dt='2026-11-06', max_points=-1, serializer=shooju.pd_series))
+evidence['argus'] = [{'sid': r['series_id'], 'fields': r['fields'], 'points': {str(k):v for k,v in r.get('points',pd.Series(dtype=float)).items()}} for r in rows]
+Path('.agent/basis-collection/probe.json').write_text(json.dumps(evidence, default=str, indent=2), encoding='utf-8')
+print(json.dumps(evidence, default=str, indent=2))
+

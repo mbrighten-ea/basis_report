@@ -1,0 +1,91 @@
+"""Analytical field opportunities do not require executable Excel controls.
+
+The downstream boundary what-if is explicitly not an implementable workbook
+scenario. It never creates manual changes or joins executable coverage packages.
+"""
+from . import candidate_rules as rules,maintenance,production,profiles
+from .workbooks import cell
+VERSION='field-review-1'
+
+
+def discover(book,row,diagnostics,fields,evidence,residual,existing,config,snapshot_at=None):
+    month=diagnostics['data_as_of'][:7]; as_of=diagnostics.get('review_as_of',diagnostics['data_as_of'])
+    if not production.numeric(residual) or not residual or not diagnostics['remaining_days'] or (snapshot_at and as_of<snapshot_at[:10]): return []
+    baseline=production.aggregate_check(book,row)
+    if not baseline['verified']: return []
+    used={rules.maintenance_key(e['field']) for s in existing for e in s.get('field_evaluations',[])}
+    deductions={d['column']:d for d in evidence.get('field_maintenance',[])}
+    results=[]
+    for field in fields:
+        audit=field.get('candidate_diagnostics',{}); current=field['cached_mcm_d']
+        audit['analytical_review_eligible']=bool(field.get('independent_accounting',True) and production.numeric(current) and current>0)
+        if not audit['analytical_review_eligible'] or rules.maintenance_key(field['field']) in used: continue
+        d=field.get('profile_diagnostics') or profiles.inspect(book,row,field,as_of)
+        deduction=deductions.get(field['column']); raw=[]
+        p=rules.profile(book,row,field,d,deduction,config)
+        if p and p['triggered']: raw.append(('PROFILE_EXTREMUM',p['anchor_mcm_d'],1,p))
+        op=rules.operating(d,month,config)
+        audit['analytical_operating_range']=op
+        if op.get('usable'):
+            loss=deduction['effective_deduction_mcm_d'] if deduction and deduction['verified'] else 0.
+            lower,upper=max(0.,op['lower_mcm_d']-loss),max(0.,op['upper_mcm_d']-loss)
+            metric={'rule_id':'OBSERVED_RANGE','triggered':current<lower or current>upper,'current_mcm_d':current,
+                'lower_mcm_d':lower,'upper_mcm_d':upper,'anchor_mcm_d':max(0.,op['anchor_mcm_d']-loss),
+                'calculation':op['calculation'],'publication_verified':op['publication_verified']}
+            if metric['triggered']: raw.append(('OBSERVED_RANGE',(current+metric['anchor_mcm_d'])/2,1,metric))
+            # Historical observed output and today's explicit model deduction
+            # must be compared on a consistent net basis.
+            balance_op={**op,'normal_observations':[{**p,'observed_mcm_d':max(0.,p['observed_mcm_d']-loss)} for p in op['normal_observations']],
+                'lower_mcm_d':lower,'upper_mcm_d':upper}
+            balance_d={**d,'operating_trend_review':{**d['operating_trend_review'],
+                'recent_confirmed_months':[{**p,'mcm_d':max(0.,p['mcm_d']-loss)} for p in d['operating_trend_review']['recent_confirmed_months']]}}
+            balance=rules.balancing(field,balance_d,balance_op,config,1 if residual>0 else -1)
+            if balance: raw.append(('OPERATING_FLEXIBILITY',balance['target_mcm_d'],2,balance))
+        if deduction and deduction.get('verified') and production.numeric(deduction.get('source_model_difference_mcm_d')) and deduction.get('source_sid'):
+            difference=deduction['source_model_difference_mcm_d']
+            if abs(difference)>=config['minimum_effect_mcm_d']:
+                metric={'rule_id':'MAINTENANCE_COMPARISON','difference_mcm_d':difference,
+                    'current_mcm_d':current,'calculation':'Effective monthly model deduction minus same-month source-linked assumption',
+                    'source_sid':deduction['source_sid'],'source_cell':deduction['source_cell'],
+                    'unit':'mcm/d','physical_comparability_verified':False}
+                raw.append(('MAINTENANCE_COMPARISON',current+difference,1,metric))
+        raw.sort(key=lambda t:({'PROFILE_EXTREMUM':0,'MAINTENANCE_COMPARISON':1,'OBSERVED_RANGE':2,'OPERATING_FLEXIBILITY':3}[t[0]]))
+        for rule,target,stage,metric in raw:
+            # A conservative analytical range is not a deliverability assertion.
+            if rule!='PROFILE_EXTREMUM':
+                target=current+max(-current*config['continuity_fraction'],min(current*config['continuity_fraction'],target-current))
+            if target<0 or (target-current)*residual<=0: continue
+            events=rules.current_constraints(field.get('operational_evidence') or maintenance.field_events(
+                {**evidence,'events':evidence.get('events',{'available':False,'data':None})},field['field'],as_of),month,as_of)
+            assessment=rules.feasibility(field,events,target,month,as_of)
+            target=assessment['bounded_target_mcm_d']
+            blocked=assessment['outcome']=='Adjustment contradicted'
+            if abs(target-current)<config['minimum_effect_mcm_d'] and not (blocked and stage==1): continue
+            # Substitute only a cached field boundary in the validated aggregate
+            # calculation. No field formula/manual input is changed or inferred.
+            after=production.downstream(book,row,{field['column']+str(row):target})['HN'+str(row)]
+            change=after-baseline['recalculated']['HN'+str(row)]
+            if (change*residual<=0 or abs(change)<config['minimum_effect_mcm_d']) and not blocked: continue
+            implementation=('Operating evidence requires further review' if audit.get('eligible') else 'Safe Excel adjustment control not verified')
+            assessment['uncertainties'].append(implementation+'; analytical boundary sensitivity only')
+            assessment['outcome']='Adjustment contradicted' if blocked else 'Conditional candidate'
+            note='operating evidence needs review' if audit.get('eligible') else 'safe Excel input unverified'
+            reason=rules.reason(rule,month,{**metric,'current_mcm_d':current}).split(';')[0].rstrip('.')+'; investigation only: '+note+'.'
+            if blocked: reason+=' Proposed adjustment contradicted by a verified capacity constraint.'
+            evaluation={'field':field['field'],'column':field['column'],'existing_forecast_mcm_d':current,
+                'proposed_output_mcm_d':target,'field_change_mcm_d':target-current,'reason_for_review':reason,
+                'rule_id':rule,'source_metrics':metric,'feasibility':assessment,'adjustment_outcome':assessment['outcome'],
+                'adjustment_range':{'minimum_change_mcm_d':min(0.,target-current),'maximum_change_mcm_d':max(0.,target-current),
+                    'range_kind':'conditional analytical range; no executable manual mapping'},
+                'aggregate_boundary_change_mcm_d':change,'manual_adjustment':None,
+                'field_actuals_verified':False,'remaining_days_limitation':'No independent daily field actuals or executable adjustment mapping'}
+            results.append({'kind':'production investigation','label':field['field']+' investigation','priority':stage,
+                'rule_id':rule,'review_only':True,'scenario_available':False,'changes':[],'field_evaluations':[evaluation],
+                'gassco_mcm_d':diagnostics['forecast_mcm_d'],'gassco_change_mcm_d':0.,
+                'analytical_boundary_effect_mcm_d':change,'candidate_category':'Investigation-only opportunities',
+                'adjustment_outcome':assessment['outcome'],'suggestion_only':True,'applied':False,'published':False,
+                'evidence':{'anchor':reason,'metrics':metric,'calculation':'Hypothetical downstream field-boundary substitution; not an executable workbook scenario'}})
+            audit.update(analytical_review_selected=True,analytical_review_version=VERSION,analytical_tests=[metric],analytical_target_mcm_d=target,
+                analytical_boundary_effect_mcm_d=change)
+            used.add(rules.maintenance_key(field['field'])); break
+    return sorted(results,key=lambda s:(s['priority'],-abs(s['analytical_boundary_effect_mcm_d']),s['label']))

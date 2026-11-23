@@ -1,0 +1,102 @@
+﻿"""Offline AppTest of the real dashboard, against the task's recalculated snapshot."""
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+import json,sys,time
+from datetime import date
+from streamlit.testing.v1 import AppTest
+ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
+from norway import ui,workbooks,field_scenarios,ui_session,review_methods
+OUT=ROOT/'outputs/norway_november_outlook/20261102-01'
+bundle=json.loads((OUT/'after-bundle.json').read_text(encoding='utf-8'))
+with workbooks.opened(workbooks.DEFAULT_STATE,bundle['registration_id']) as (record,books): pass
+@contextmanager
+def cached_opened(*args,**kwargs): yield record,books
+
+def lines(app):
+    chart=next(json.loads(x.proto.spec) for x in app.get('plotly_chart') if 'Expanding MTD average' in x.proto.spec)
+    return {t['name']:t for t in chart['data']}
+
+def model(app): return app.session_state['scenario_drafts'][app.session_state['active_draft_scope']]
+
+def edit(app,col,updates):
+    table=next(t for t in app.dataframe if t.key and t.key.startswith('_field_editor_') and col in t.value.index)
+    position=table.value.index.tolist().index(col)
+    state=dict(app.session_state[table.key]);rows={int(k):dict(v) for k,v in state.get('edited_rows',{}).items()}
+    rows.setdefault(position,{}).update(updates)
+    app.session_state[table.key]={'edited_rows':rows,'added_rows':[],'deleted_rows':[]}
+    app.run(timeout=90);assert not app.exception,list(app.exception)
+
+checks=[];start=time.perf_counter()
+with patch('norway.ui_session.current_workbooks',return_value=(bundle,{r:s['sha256'] for r,s in record['sources'].items()},None,False)),\
+     patch('norway.dashboard.opened',cached_opened),\
+     patch('norway.maintenance_loading.load',side_effect=AssertionError('No navigation retrieval')) as loader,\
+     patch('norway.sources.connection',side_effect=AssertionError('No live reads')) as provider,\
+     patch('norway.ui_session.ingest',side_effect=AssertionError('No ingestion')):
+    app=AppTest.from_file(str(ROOT/'norway/dashboard.py'),default_timeout=90).run(timeout=90)
+    assert not app.exception,list(app.exception)
+    assert any(m.label=='Actual MTD production' and m.value=='323.50 mcm/d' for m in app.metric)
+    assert any(m.label=='Illustrative month-end average' and m.value=='321.98' for m in app.metric)
+    assert 'Your forecast' not in lines(app)
+    assert any('Maintenance schedule loaded' in c.value for c in app.caption)
+    initial=lines(app);checks.append('November default: unknown recovery, zero automatic field cuts, 321.98 conditional month end')
+    edit(app,'FU',{'Include':True,'Your adjustment (mcm/d)':-.05})
+    l=lines(app);assert abs(l['Your forecast']['y'][0]-(337.87417330671866+model(app)['simulation']['gassco_change_mcm_d']))<1e-8
+    assert l['Required remaining-day average']==initial['Required remaining-day average']
+    checks.append('Applied overlay uses exact simulator effect; original benchmark and actuals preserved')
+    edit(app,'FU',{'Include':False});assert 'Your forecast' not in lines(app)
+    assert abs(model(app)['field_choices']['FU']['forecast']-model(app)['field_choices']['FU']['workbook_mcm_d']+.05)<1e-8
+    edit(app,'FU',{'Include':True});assert 'Your forecast' in lines(app)
+    app.switch_page('maintenance_page.py').run(timeout=90);assert not app.exception,list(app.exception)
+    app.switch_page('production_page.py').run(timeout=90);assert 'Your forecast' in lines(app)
+    next(b for b in app.button if b.label=='Reset').click().run(timeout=90);assert 'Your forecast' not in lines(app)
+    checks.append('Untick, retick, page navigation and Reset do not chart remembered unselected values')
+    app.switch_page('maintenance_page.py').run(timeout=90)
+    next(w for w in app.number_input if w.label=='Net gas change (mcm/d)').set_value(2.)
+    next(w for w in app.date_input if w.label=='From').set_value(date(2026,11,6))
+    next(w for w in app.text_input if w.label=='Production evidence / assumption basis').set_value('Synthetic UI scenario only: reconciled net gas recovery, not an operating estimate')
+    next(w for w in app.checkbox if w.label.startswith('Baseline, workbook')).check()
+    next(b for b in app.button if b.label=='Apply known-event assumption').click().run(timeout=90)
+    assert not app.exception,list(app.exception)
+    assert not app.error,[x.value for x in app.error]
+    with patch('norway.ui_session.save_scenario',return_value='test-maintenance-draft') as save:
+        next(b for b in app.button if b.label=='Save maintenance draft').click().run(timeout=90)
+        saved=save.call_args.args[2]['maintenance_scenario']
+        assert saved['controls']['known_maintenance_change']['change_mcm_d']==2.
+        assert saved['known_maintenance_sensitivity']['range_established']
+    app.switch_page('production_page.py').run(timeout=90);assert not app.exception,list(app.exception)
+    l=lines(app);assert 'Recommended forecast' in l
+    package=model(app)['recommended_package_reference']
+    assert abs(l['Recommended forecast']['y'][0]-(337.87417330671866+package['recommended_total_mcm_d']))<1e-8
+    next(b for b in app.button if b.label=='Use recommended changes').click().run(timeout=90)
+    l=lines(app);assert 'Recommended / Your forecast' in l
+    assert 'Recommended forecast' not in l and 'Your forecast' not in l
+    checks.append('Explicit dated recovery persists; partial recommendation and coincident recommended/applied overlays work')
+    chart_specs=[json.loads(x.proto.spec) for x in app.get('plotly_chart')]
+    (OUT/'ui-chart-specs.json').write_text(json.dumps(chart_specs,indent=2),encoding='utf-8')
+    (OUT/'ui-displayed-metrics.json').write_text(json.dumps([{'label':m.label,'value':m.value} for m in app.metric],indent=2),encoding='utf-8')
+    app.switch_page('reviews_page.py').run(timeout=90)
+    with patch('norway.review.export') as export:
+        path=OUT/'ui-export-placeholder.json';path.write_text('{}',encoding='utf-8');export.return_value=path
+        next(b for b in app.button if b.label=='Export analysis for ChatGPT').click().run(timeout=90)
+        assert not app.exception,list(app.exception)
+        sent=export.call_args.args[1]
+        assert sent['maintenance']['selected_scenario']['controls']['known_maintenance_change']['change_mcm_d']==2.
+        assert sent['production']['forecast_overlays']==sent['field_workspace']['forecast_overlays']
+        assert sent['production']['conditional_forecast']['recommendation_context']['known_maintenance_selection']['start']=='2026-11-06'
+        (OUT/'ui-export-identity.json').write_text(json.dumps({
+            'forecast_overlays':sent['production']['forecast_overlays'],
+            'maintenance_scenario':sent['maintenance']['selected_scenario'],
+            'scenario_context':sent['scenario_context']},indent=2),encoding='utf-8')
+    app.switch_page('maintenance_page.py').run(timeout=90)
+    next(b for b in app.button if b.label=='Clear known-event assumption').click().run(timeout=90)
+    app.switch_page('production_page.py').run(timeout=90)
+    assert 'Recommended forecast' not in lines(app)
+    next(b for b in app.button if b.label=='Reset').click().run(timeout=90)
+    assert 'Your forecast' not in lines(app)
+    loader.assert_not_called();provider.assert_not_called()
+    checks.append('Exports preserve scenario identity and chart totals; navigation makes no live/capacity fetch calls')
+receipt={'passed':checks,'seconds':time.perf_counter()-start,'browser':{'available':False,
+    'reason':'Playwright absent from approved environment; browser access host unavailable. No user Chrome access requested.'}}
+(OUT/'ui-checks.json').write_text(json.dumps(receipt,indent=2),encoding='utf-8')
+print(json.dumps(receipt,indent=2))

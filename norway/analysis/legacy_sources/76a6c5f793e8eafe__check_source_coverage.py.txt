@@ -1,0 +1,91 @@
+"""Reconcile the last raw observation month to workbook field components.
+
+An unmapped raw field is a mapping question, not automatically additional pipeline
+production: host, licence and route scope still need to be reconciled.
+"""
+from __future__ import annotations
+
+import argparse
+import calendar
+import csv
+import datetime as dt
+import json
+from pathlib import Path
+import pickle
+import re
+
+from diagnose_fields import column, numeric
+
+
+def run(root: Path) -> dict:
+    evidence = json.loads((root / 'field_evidence.json').read_text(encoding='utf-8'))
+    with (root / '_work' / 'cells.pkl').open('rb') as handle:
+        sheets = pickle.load(handle)
+    raw = sheets['NPD_raw']['values']
+    production = sheets['Production mcm_d']['values']
+    dated_rows = [(int(address[1:]), value) for address, value in raw.items()
+                  if re.fullmatch(r'D\d+',address) and isinstance(value,dt.datetime)]
+    raw_row, date = max(dated_rows,key=lambda item:item[1])
+    model_row = next(int(address[1:]) for address, value in production.items()
+                     if re.fullmatch(r'E\d+',address) and value==date and int(address[1:])>23)
+    days = calendar.monthrange(date.year,date.month)[1]
+    mapping = {}
+    for field in evidence['fields']:
+        for raw_name in field['raw_scope']:
+            if raw_name:
+                mapping.setdefault(raw_name.upper(), []).append(field['column'])
+    records = []
+    for address, name in raw.items():
+        if not re.fullmatch(r'[A-Z]+5',address) or name is None:
+            continue
+        source_cell = column(address)+str(raw_row)
+        volume = raw.get(source_cell)
+        if not numeric(volume):
+            continue
+        mapped_columns = mapping.get(str(name).upper(),[])
+        records.append({
+            'raw_field':name, 'source_cell':'NPD_raw!'+source_cell,
+            'observation_month':date.strftime('%Y-%m'), 'raw_volume_bcm':volume,
+            'raw_mcm_d':volume*1000/days, 'model_columns':';'.join(mapped_columns),
+            'mapping_status':'matched by workbook name/group' if mapped_columns else 'unmapped name; scope review required',
+        })
+    unmatched = [record for record in records if not record['model_columns'] and record['raw_mcm_d']>0]
+    matched_differences = []
+    for field in evidence['fields']:
+        observations = [record for record in records if field['column'] in record['model_columns'].split(';')]
+        if len(observations)!=len(field['raw_scope']):
+            continue
+        raw_rate = sum(record['raw_mcm_d'] for record in observations)
+        model_value = production.get(field['column']+str(model_row))
+        # For a SUM reconciliation only, Excel ignores empty cells. Keep missing
+        # status explicit; this is never an imputation into historical inputs.
+        sum_contribution = model_value if numeric(model_value) else 0.0
+        if abs(sum_contribution-raw_rate)>1e-8:
+            matched_differences.append({
+                'field':field['field'], 'workbook_cell':f"Production mcm_d!{field['column']}{model_row}",
+                'cached_value':model_value, 'raw_mcm_d':raw_rate,
+                'difference_mcm_d':sum_contribution-raw_rate,
+                'status':'missing workbook value' if model_value is None else 'value mismatch',
+            })
+    raw_total=sum(record['raw_mcm_d'] for record in records)
+    total_model=production['H'+str(model_row)]
+    result = {
+        'observed_month':date.strftime('%Y-%m'), 'raw_sum_mcm_d':raw_total,
+        'workbook_H_cell':f'Production mcm_d!H{model_row}', 'workbook_H_mcm_d':total_model,
+        'workbook_minus_raw_mcm_d':total_model-raw_total,
+        'unmapped_positive_sources':unmatched,
+        'mapped_component_differences':matched_differences,
+        'explained_difference_mcm_d':sum(x['difference_mcm_d'] for x in matched_differences)-sum(x['raw_mcm_d'] for x in unmatched),
+        'interpretation':'Historical H-component coverage only; not a forecast revision or pipeline-scope deficit',
+    }
+    (root/'source_coverage.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
+    with (root/'source_coverage.csv').open('w',newline='',encoding='utf-8-sig') as handle:
+        writer=csv.DictWriter(handle,fieldnames=list(records[0]));writer.writeheader();writer.writerows(records)
+    print('Historical source coverage:',date.strftime('%Y-%m'), 'workbook-minus-raw',total_model-raw_total)
+    return result
+
+
+if __name__=='__main__':
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output',type=Path,default=Path(__file__).resolve().parent)
+    run(parser.parse_args().output)

@@ -1,0 +1,22 @@
+from pathlib import Path
+exec(compile(Path('.agent/basis-collection/probe.py').read_text().split('evidence = {}')[0], 'probe setup', 'exec'))
+out = {}
+for day in ['2026-10-16', '2026-10-19']:
+    v, f = read(conn, r'sid="Argus\Prices\250960601\8"', day, day, day)
+    out[day] = {'fields': f, 'points': {str(k):v for k,v in v.items()}}
+out['physical'] = {name: read(conn, f'sid="{sid}"', '2026-11-09', '2027-01-01', '2027-03-31')[1] for name,sid,unit,sign in BALANCE_SERIES if 'storage' in name or 'France' in name}
+out['error_catalogue'] = list(conn.scroll(r'(sid:teams\natural_gas\* AND (description:MAE OR description:backtest OR description:"rolling error" OR sid:*NBP*error* OR sid:*ZTP*error*))@asof:2026-11-09T00:00:00', fields=['*'], max_points=0, max_series=50))
+Path('.agent/basis-collection/source-checks.json').write_text(json.dumps(out,default=str,indent=2),encoding='utf-8')
+print(json.dumps(out,default=str,indent=2))
+from openpyxl import load_workbook
+for filename, sheets in [('Basis report master file MB_COPY.xlsx', ['NBP backtesting','ZTP backtesting']), ('UK Gas balances MASTER NEW.xlsx', ['Balance','Storage excl. Rough']), ('SO - Belgian Balance MB_COPY.xlsx', ['Balance','Supply sorted & forecasts'])]:
+    wb = load_workbook(ROOT/'excel_files'/filename, read_only=True, data_only=False)
+    print(filename, wb.sheetnames)
+    for sheet in sheets:
+        ws = wb[sheet]
+        for row in ws.iter_rows(min_row=1, max_row=250, max_col=60):
+            for c in row:
+                value = c.value
+                if isinstance(value,str) and (re.search(r'MAE|rolling|error|hardcod|adjust|assum|imbalan|\+0\.5',value,re.I) or (sheet.endswith('backtesting') and c.row<8 and c.column<20)):
+                    print(sheet,c.coordinate,value[:350])
+    wb.close()

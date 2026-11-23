@@ -1,0 +1,189 @@
+"""Presentation-facing field choices; existing engines own all numerical checks."""
+import streamlit as st
+
+from . import candidates, candidate_options, candidate_rules, performance, production, reporting
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+@performance.timed('candidate.calculate')
+def candidate_review(registration, month, as_of, run_id, residual, rule_version,
+                     _book, _row, _diagnostics, _fields, _evidence, _outlook, _snapshot_at):
+    fields = [dict(field) for field in _fields]
+    result = candidates.generate(_book, _row, _diagnostics, fields, _evidence, _outlook,
+        snapshot_available_at=_snapshot_at)
+    return result, {field['column']:field['candidate_diagnostics'] for field in fields}
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def field_simulation(registration, month, as_of, run_id, changes, _book, _row, _fields, _deductions):
+    return candidates.simulate(_book, _row, [{'cell':cell,'after':value} for cell,value in changes], _fields, _deductions)
+
+
+def screen(bundle, books, expectation):
+    p = bundle['production']
+    result, audits = candidate_review(bundle['registration_id'], bundle['reporting_month'], bundle['requested_as_of'],
+        bundle['run_id'], expectation['difference_from_workbook_mcm_d'], candidate_rules.VERSION,
+        books['production'], bundle['validation']['production_row'], p['diagnostics'], p['field_registry'],
+        bundle['maintenance'], expectation, reporting.candidate_snapshot_cutoff(
+            bundle.get('reporting_context', {}), bundle['sources']['production'].get('registered_at')))
+    for field in p['field_registry']:
+        field['candidate_diagnostics'] = audits[field['column']]
+    return result
+
+
+def catalogue(result):
+    return {option['field_evaluations'][0]['column']:option for option in result
+        if not option.get('package_type') and option.get('field_evaluations')}
+
+
+def split_options(options, limit=6):
+    recommended, additional, seen = [], [], set()
+    for option in options.values():
+        identity = candidate_rules.maintenance_key(option['field_evaluations'][0]['field'])
+        if identity in seen:
+            continue
+        if executable(option) and len(recommended) < limit:
+            recommended.append(option)
+        else:
+            additional.append(option)
+        seen.add(identity)
+    return recommended, additional
+
+
+def executable(option):
+    return bool(option.get('changes') and option.get('scenario_available', True) and not option.get('review_only'))
+
+
+def baseline(bundle):
+    return {'kind':'production', 'changes':[], 'gassco_change_mcm_d':0.,
+        'gassco_mcm_d':bundle['production']['diagnostics']['forecast_mcm_d'], 'label':'No field adjustments',
+        'field_assumptions':[], 'applied':False, 'published':False}
+
+
+def prepare(model, options):
+    choices = model.setdefault('field_choices', {})
+    for column, option in options.items():
+        suggested = option['field_evaluations'][0]['proposed_output_mcm_d']
+        choice = choices.setdefault(column, {'include':False, 'forecast':suggested, 'edited':False})
+        if not choice['include'] and not choice.get('edited'):
+            choice['forecast'] = suggested
+    return choices
+
+
+def editor_changes(model, columns, edited_rows):
+    """Streamlit reports original row positions; persistent state uses field IDs."""
+    for position, updates in edited_rows.items():
+        if int(position) < 0 or int(position) >= len(columns):
+            raise ValueError('Unknown field row')
+        choice = model['field_choices'][columns[int(position)]]
+        if 'Include' in updates:
+            choice['include'] = bool(updates['Include'])
+        if 'My forecast' in updates:
+            choice.update(forecast=updates['My forecast'], edited=True)
+
+
+def control_value(field, evaluation, value):
+    name = field['field'].title()
+    if not production.numeric(value):
+        raise ValueError(name+': enter a finite full-month forecast in mcm/d')
+    bounds = evaluation['adjustment_range']
+    lower, upper = bounds.get('minimum_forecast_mcm_d', 0.), bounds.get('maximum_forecast_mcm_d')
+    if value < lower-1e-8 or upper is not None and value > upper+1e-8:
+        interval = f'{lower:.6g} to {upper:.6g}' if upper is not None else f'at least {lower:.6g}'
+        raise ValueError(f'{name}: permitted forecast is {interval} mcm/d; entered {value:.6g}')
+    manual = evaluation.get('manual_adjustment')
+    if not manual:
+        raise ValueError(name+': no verified executable workbook control')
+    driver, before = manual['cell'], manual['before']
+    if driver == field['cell'] and 'sensitivity_mcm_d_per_unit' in field:
+        return before + value - field['cached_mcm_d']
+    deduction = evaluation.get('maintenance')
+    if deduction and driver == deduction['deduction_cell'] and deduction['verified'] and deduction['manual_driver_supported']:
+        return before + deduction['gross_mcm_d'] - value - deduction['effective_deduction_mcm_d']
+    raise ValueError(name+': requested output has no verified manual adjustment path')
+
+
+def simulate_choices(bundle, books, choices, options):
+    fields = bundle['production']['field_registry']
+    by_column = {field['column']:field for field in fields}
+    def calculate(changes):
+        return field_simulation(bundle['registration_id'],bundle['reporting_month'],bundle['requested_as_of'],
+            bundle['run_id'],tuple((c['cell'],c['after']) for c in changes),books['production'],
+            bundle['validation']['production_row'],fields,bundle['maintenance']['field_maintenance'])
+    changes, evaluations, assumptions = [], [], []
+    for column, choice in sorted(choices.items()):
+        if not choice['include']:
+            continue
+        option = options.get(column)
+        if not option or not executable(option):
+            raise ValueError(by_column.get(column, {}).get('field', column).title()+': investigation only; cannot simulate')
+        field, evaluation = by_column[column], option['field_evaluations'][0]
+        value = choice['forecast']
+        after = control_value(field, evaluation, value)
+        checked = candidate_options.at_input(option, after, calculate, fields, bundle['production']['diagnostics'])
+        if checked is None or abs(checked['predicted_cells'][field['cell']]-value)>1e-8:
+            raise ValueError(field['field'].title()+': value violates the verified control or remaining-period bounds')
+        changes.extend(checked['changes'])
+        evaluations.extend(checked['field_evaluations'])
+        assumptions.append({'column':column,'field':field['field'], 'workbook_mcm_d':field['cached_mcm_d'],
+            'forecast_mcm_d':value,'change_mcm_d':value-field['cached_mcm_d'],
+            'suggested_mcm_d':evaluation['proposed_output_mcm_d']})
+    if not candidate_rules.joint_capacity_supported(evaluations):
+        assets = sorted({check['asset'] for evaluation in evaluations
+            for check in evaluation['feasibility'].get('shared_capacity_checks',[])})
+        raise ValueError('Selected fields exceed a verified shared-facility capacity envelope: '+', '.join(assets))
+    if not assumptions:
+        return baseline(bundle)
+    combined = calculate(changes)
+    for assumption in assumptions:
+        cell = by_column[assumption['column']]['cell']
+        if abs(combined['predicted_cells'][cell]-assumption['forecast_mcm_d'])>1e-8:
+            raise ValueError(assumption['field'].title()+': joint calculation changes another selected field')
+    combined.update(label='Analyst field assumptions',field_assumptions=assumptions,field_evaluations=evaluations)
+    return combined
+
+
+def restore_choices(model, bundle, options):
+    """Translate an explicitly reopened legacy scenario; never rewrite its record."""
+    saved = model.get('simulation') or {}
+    prepare(model, options)
+    if not saved.get('changes'):
+        return
+    selected = {}
+    for change in saved['changes']:
+        match = next(((column, option) for column, option in options.items() if executable(option)
+            and option['changes'][0]['cell'] == change['cell']), None)
+        if match is None:
+            raise ValueError('Saved scenario contains a field unavailable under the current evidence; keep it as a historical review')
+        column, option = match
+        field = next(f for f in bundle['production']['field_registry'] if f['column']==column)
+        value = saved.get('predicted_cells', {}).get(field['cell'])
+        control_value(field, option['field_evaluations'][0], value)
+        selected[column] = {'include':True,'forecast':value,'edited':True}
+    model['field_choices'].update(selected)
+
+
+def update(model, bundle, books, options):
+    try:
+        proposed = simulate_choices(bundle, books, model['field_choices'], options)
+    except (ValueError, TypeError, KeyError) as exc:
+        model['field_error'] = str(exc)
+        if not model.get('simulation'):
+            model['simulation'] = baseline(bundle)
+        return False
+    model['simulation'] = proposed
+    model['pending_changes'] = [{'cell':c['cell'],'after':c['after']} for c in proposed['changes']]
+    model['active_fields'] = {row['column']:row['forecast_mcm_d'] for row in proposed['field_assumptions']}
+    model.pop('field_error', None)
+    return True
+
+
+def reset(model, bundle, options):
+    model['field_choices'] = {}
+    prepare(model, options)
+    model.update(simulation=baseline(bundle),pending_changes=[],active_fields={},fields={})
+    model['editor_revision'] = model.get('editor_revision',0)+1
+    model.pop('field_error',None)
+    model.pop('saved_notice',None)
+    model.pop('restore_notice',None)
+    st.session_state.pop('prepared_bundle',None)

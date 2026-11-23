@@ -1,0 +1,35 @@
+"""Real bounded maintenance refresh, isolated writes, shared immutable read-through."""
+import json,sys
+from pathlib import Path
+OUT=Path(__file__).parent
+ROOT=OUT.parents[2]
+sys.path.insert(0,str(ROOT))
+from norway import sources,maintenance_loading
+from norway.workbooks import DEFAULT_STATE
+
+original=sources.cached_read
+def cached(state,category,identity,loader,force=False):
+    if not force:
+        with sources.read_policy(False):
+            prior=original(DEFAULT_STATE,category,identity,loader)
+        if prior.get('available'):return prior
+    return original(state,category,identity,loader,force)
+
+sources.cached_read=cached
+bundle=json.loads((OUT/'pinned.json').read_text(encoding='utf-8'))
+updated=maintenance_loading.load(OUT/'state',bundle,force=True)
+(OUT/'prepared.json').write_text(json.dumps(updated),encoding='utf-8')
+m=updated['maintenance'];d=updated['production']['diagnostics']
+receipt={'cutoff':d['data_as_of'],'forecast':d['forecast_mcm_d'],
+    'schedule_mean':m.get('remaining_scheduled_mean_mcm_d'),
+    'events':{k:m.get('events',{}).get(k) for k in ('available','identity','reason')},
+    'event_count':len((m.get('events',{}).get('data') or {}).get('events',[])),
+    'site_counts':m.get('site_impact',{}).get('coverage_counts'),
+    'known_gas_quantified':m.get('site_impact',{}).get('production_impact_quantified'),
+    'retrievals':m.get('retrieval_evidence'),'warnings':m.get('warnings'),
+    'risk':{k:m['selected_forecast']['new_unplanned'].get(k) for k in
+        ('supported','sample_count','method','sample_scope','central_remaining_mcm_d','central_full_month_mcm_d')},
+    'bridge':{k:updated['forecast_discrepancy_bridge'].get(k) for k in
+        ('current_deviation_mcm_d','planned_maintenance_effect_mcm_d','extra_unplanned_risk_full_month_change_mcm_d','remaining_difference_mcm_d')}}
+(OUT/'maintenance-receipt.json').write_text(json.dumps(receipt,indent=2),encoding='utf-8')
+print(json.dumps(receipt,indent=2))

@@ -1,0 +1,39 @@
+"""Local-only replay checks. New defaults are registered in disposable state."""
+import json
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
+
+from norway import history, reporting, review, sources, ui_session
+from norway.tests.reference import copy_reference
+from norway.workbooks import DEFAULT_STATE,ROOT,digest
+
+cache_read=sources.cached_read
+def saved_sources(state,*args,**kwargs):
+    # review.analyse installs offline policy: this cannot load or write sources.
+    return cache_read(DEFAULT_STATE,*args,**kwargs)
+
+results=[]
+with tempfile.TemporaryDirectory(dir=ROOT/'outputs',prefix='workflow-evaluation-') as tmp:
+    record=copy_reference(tmp)
+    with patch('norway.sources.cached_read',side_effect=saved_sources),patch('norway.sources.connection',side_effect=AssertionError('No external query')):
+        for day in (15,19):
+            b=review.analyse(tmp,'2026-10',f'2026-10-{day:02}',record['id'])
+            p=b['production']; m=b['maintenance']
+            results.append({'case':'immutable October reference, observation-cutoff comparison, not historical forecast vintage',
+                'month':b['reporting_month'],'as_of':b['requested_as_of'],
+                'actual_mtd_mcm_d':p['diagnostics']['actual_mtd_mcm_d'],'remaining_days':p['diagnostics']['remaining_days'],
+                'required_remaining_rate_mcm_d':p['conditional_forecast']['required_remaining_rate_mcm_d'],
+                'maintenance_context':m['review_context'],'new_unplanned':{k:m['selected_forecast']['new_unplanned'].get(k) for k in ('supported','sample_count','central_remaining_mcm_d','central_full_month_mcm_d')},
+                'coverage':p['candidate_coverage'],
+                'scenarios':[{'label':s.get('label'),'outcome':s.get('adjustment_outcome'),'effect':s.get('gassco_change_mcm_d'),
+                    'residual':s.get('unexplained_residual_mcm_d'),'reasons':[f['reason_for_review'] for f in s.get('field_evaluations',[])]} for s in p['candidates'] if s.get('changes')]})
+    with patch('norway.sources.cached_read',side_effect=saved_sources),patch('norway.sources.connection',side_effect=AssertionError('No external query')):
+        b=ui_session.register_inputs(tmp,reporting.DEFAULT_PRODUCTION,reporting.DEFAULT_FLOWS)
+        results.append({'case':'new default files; explicit registration in disposable state only',
+            'month':b['reporting_month'],'as_of':b['requested_as_of'],'reporting_context':b['reporting_context'],
+            'hashes':{r:s['sha256'] for r,s in b['sources'].items()},'maintenance_context':b['maintenance']['review_context'],
+            'coverage':b['production']['candidate_coverage'],
+            'scenarios':[{'label':s.get('label'),'effect':s.get('gassco_change_mcm_d')} for s in b['production']['candidates'] if s.get('changes')]})
+(ROOT/'.agent/workflow-evaluation.json').write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding='utf-8')
+print(json.dumps(results,ensure_ascii=False,indent=2))

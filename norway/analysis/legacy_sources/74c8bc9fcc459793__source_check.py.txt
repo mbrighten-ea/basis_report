@@ -1,0 +1,32 @@
+"""Targeted follow-up to catalogue audit, read only."""
+import json, sys
+from pathlib import Path
+from datetime import datetime, timezone
+ROOT=Path(__file__).resolve().parents[3]
+sys.path.insert(0,str(ROOT))
+from norway.sources import connection
+from eod.extract import fetch, DAILY
+cutoff=datetime.now(timezone.utc).isoformat()[:19]
+out={'retrieved_at':datetime.now(timezone.utc).isoformat(),'cutoff':cutoff,'requests':[]}
+queries=[('daily_production','country_iso=NO economic_property=production frequency=daily energy_product=natural_gas lifecycle_stage=actual',20),
+    ('daily_exports','sid="'+DAILY['norway'][0]+'"',2),
+    ('draugen',r'sid:npd\monthly_by_field\* source_obj.npdid_information_carrier="43758" source_obj.aspect="Gas - saleable"',3)]
+try:
+    conn=connection()
+    for name,q,limit in queries:
+        record={'name':name,'query':q+'@asof:'+cutoff,'max_series':limit}
+        try:
+            rows=list(conn.scroll(record['query'],fields=['*','meta.updated_at'],max_points=0,max_series=limit))
+            record['series']=[{'sid':r['series_id'],'fields':r.get('fields',{})} for r in rows]
+            print(name,len(rows))
+            if name=='daily_exports' and len(rows)==1:
+                record['values']=fetch(conn,DAILY['norway'][0],cutoff,'2026-11-01','2026-11-03')
+            if name=='draugen' and len(rows)==1:
+                record['values']=fetch(conn,rows[0]['series_id'].split('@')[0],cutoff,'2026-08-01','2026-10-01')
+        except Exception as exc:
+            record['error']=type(exc).__name__
+        out['requests'].append(record)
+except Exception as exc:
+    out['error']=type(exc).__name__
+with (Path(__file__).parent/'source-check-refined.json').open('x',encoding='utf-8') as f:
+    json.dump(out,f,indent=2,default=str)

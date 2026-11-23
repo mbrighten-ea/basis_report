@@ -1,0 +1,22 @@
+"""Offline test entry point. Writes only to a new repository outputs folder."""
+import argparse,json,sys,time,unittest
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0,str(Path.cwd()))
+from norway.workbooks import ROOT
+parser=argparse.ArgumentParser()
+parser.add_argument('--output',type=Path,required=True)
+parser.add_argument('--all',action='store_true')
+args=parser.parse_args();dest=args.output.resolve()
+if not dest.is_relative_to(ROOT/'outputs'):raise ValueError('Use a new repository outputs directory')
+dest.mkdir(parents=True,exist_ok=False)
+suite=unittest.defaultTestLoader.discover(str(ROOT/'norway/tests'),top_level_dir=str(ROOT)) if args.all else unittest.defaultTestLoader.loadTestsFromNames([
+    'norway.tests.test_recovery_ranges','norway.tests.test_recovery_context','norway.tests.test_field_allocation',
+    'norway.tests.test_case_catalogue','norway.tests.test_field_review'])
+start=time.perf_counter()
+with (dest/'tests.txt').open('w',encoding='utf-8') as stream,patch('norway.sources.connection',side_effect=AssertionError('Live retrieval forbidden')):
+    result=unittest.TextTestRunner(stream=stream,verbosity=2).run(suite)
+report={'tests_run':result.testsRun,'failures':len(result.failures),'errors':len(result.errors),
+    'skips':[{'test':t.id(),'reason':reason} for t,reason in result.skipped],'seconds':time.perf_counter()-start}
+(dest/'tests.json').write_text(json.dumps(report,indent=2))
+print(json.dumps(report));raise SystemExit(0 if result.wasSuccessful() else 1)

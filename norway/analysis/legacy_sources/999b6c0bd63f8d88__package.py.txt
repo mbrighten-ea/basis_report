@@ -1,0 +1,183 @@
+"""Final bounded receipt and compact handoff; no workbooks or browser profiles."""
+import difflib,hashlib,json,subprocess,zipfile
+from pathlib import Path
+ROOT=Path(__file__).resolve().parents[3]
+OUT=Path(__file__).parent
+def read(name): return json.loads((OUT/name).read_text(encoding='utf-8'))
+def sha(path):
+    with path.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+files=read('changed-files.json')['implementation_files']
+before=read('before.json'); original_safety=read('safety.json')
+repair=read('repair-final-tests.json'); broad=read('full-tests.json'); demo=read('demonstration.json')
+flow=read('protected-flows.json')
+visual=next(json.loads(p.read_text(encoding='utf-8')) for p in sorted(OUT.glob('visual-*.json'),key=lambda p:p.stat().st_mtime,reverse=True)
+    if json.loads(p.read_text(encoding='utf-8')).get('performed') and json.loads(p.read_text(encoding='utf-8')).get('production_traces'))
+protected=[n for n in before['files'] if n.startswith('excel_files/') or n in
+    ('norway/flows.py','norway/formulas.py','outputs/norway_review/.state/review.sqlite','outputs/norway_review/.state/active_workbooks.json')]
+proof={'protected_hashes':{n:sha(ROOT/n) for n in protected},'source_files':{n:sha(ROOT/n) for n in files},
+    'index_sha256':sha(ROOT/'.git/index'),'index_identical':sha(ROOT/'.git/index')==before['index_sha256'],
+    'existing_protected_files_unchanged':all(sha(ROOT/n)==before['files'][n] for n in protected),
+    'harness_pin_archived':read('harness-isolation.json'),
+    'final_targeted_tests':repair,'broad_candidate_tests':{'run':broad['tests_run'],'failures':len(broad['failures']),'skips':len(broad['skipped'])},
+    'flows':{'frozen':flow['frozen_count'],'frozen_pass':flow['frozen_all_pass'],'current':flow['current_count'],'current_pass':flow['current_all_pass']},
+    'visual':visual,'clean_full_final_run_claimed':False}
+assert proof['existing_protected_files_unchanged'] and proof['index_identical'] and repair['success']
+with (OUT/'final-receipt.json').open('x',encoding='utf-8') as f:json.dump(proof,f,indent=2)
+with (OUT/'final-changed-files.json').open('x',encoding='utf-8') as f:
+    json.dump({'implementation_files':files,'sha256':proof['source_files']},f,indent=2)
+source_check=read('source-check.json')
+candidate=next(r for r in source_check['requests'] if r['name']=='daily_exports')
+data=candidate['values']
+audit={'retrieved_at':source_check['retrieved_at'],'query_cutoff':source_check['cutoff'],
+    'request':candidate['query'],'df':'2026-11-01','dt':'2026-11-03','candidate_sid':data['sid'],
+    'metadata':{k:v for k,v in data['fields'].items() if k in ('unit','frequency','source','country',
+        'country_iso','lifecycle_stage','description','economic_property','ea_client_description',
+        'ea_client_economic_property','meta.updated_at')}, 'source_publication_at':None,
+    'same_date_comparison':[{'date':d[:10],'shooju_mcm':v,'workbook_tracking_mcm_d':{'2026-11-01':322.,'2026-11-02':325.}[d[:10]],
+        'difference':v-{'2026-11-01':322.,'2026-11-02':325.}[d[:10]]} for d,v in data['points'].items()],
+    'live_enabled':False,'missing_evidence':['destination coverage','net production/export comparability','timezone/gas-day basis','complete-day reporting/publication rule']}
+with (OUT/'source-contract-audit.json').open('x',encoding='utf-8') as f:json.dump(audit,f,indent=2)
+diff=[]
+for name in files:
+    old=OUT/'before_code'/Path(name).name
+    prior=old.read_text(encoding='utf-8').splitlines(True) if old.exists() else []
+    diff.extend(difflib.unified_diff(prior,(ROOT/name).read_text(encoding='utf-8').splitlines(True),fromfile='before/'+name,tofile='after/'+name))
+(OUT/'final-implementation.diff').write_text(''.join(diff),encoding='utf-8')
+text=f'''# Norway forecast snapshot / actuals boundary
+
+**Live national production remains disabled.** The data boundary and deterministic
+refresh/replay path are implemented. The source audit found a matching daily
+pipeline-import candidate, not a fully verified national production mapping.
+Credentials worked; missing source definition and day metadata are the blocker.
+No field actuals switch was enabled and no forecasting methodology was adopted.
+
+`teams\\natural_gas\\EU_dashboard\\norwegian_imports_actual` is daily mcm, source
+Gassco, lifecycle actual. It returned **322 on 1 November and 325 on 2 November**,
+exactly matching frozen Tracking (both differences zero). Its metadata calls it
+Norwegian pipeline imports and does not verify UK/continental/DK/PL coverage,
+linepack/net production boundary, timezone, gas-day start or completeness rule.
+Matching two observations is insufficient to settle these questions.
+`teams\\natural_gas\\EUR\\NO\\gassco_total` is a **monthly bcm forecast**, not a
+daily actual. NPD saleable production is independently reported monthly bcm;
+no exact new field SID/publication-vintage match was established in this bounded
+audit. Catalogue limits were reached, so absence of another suitable SID is not
+claimed. See `docs/norway-production-actuals.md` for the complete source table.
+
+## Implemented behaviour
+
+- Excel forecast hash, original monthly baseline and dated workbook calendar are
+  pinned independently of actuals. Existing accepted runs are read without
+  rebuilding their maintenance calendar on upgrade. Changed files produce a
+  notice; Settings → **Reload forecast** deliberately activates new inputs.
+- Production shows **Forecast dated** and **Actuals through** separately. When
+  publication is unknown the forecast date is explicitly the local capture date.
+  Current actuals remain labelled **workbook Tracking; frozen** and Refresh actuals
+  is disabled with the precise source blocker. No Excel value is labelled latest
+  Shooju production. Other pages and the four-trace chart remain in place.
+- An approved future source contract enables one opening fetch with a 60-minute
+  successful-cache TTL, or explicit Refresh actuals. Whole-month overlap catches
+  revisions. Navigation, selections, export and saved replay do not fetch.
+- Immutable snapshots retain the SID/contract, exact query cutoff and date range,
+  retrieval time, optional publication time, provider update metadata, value
+  dates, gaps/exclusions and hashes. Empty, incompatible or regressive responses
+  retain the last success with an error. No future/partial day, intraday average,
+  zero-fill, carry-forward or monthly-volume substitution is accepted.
+- Recalculation calls the existing forecast engine. Field choices and draft
+  origin survive cutoff changes; consumed dated losses are excluded from the
+  future without transferring their volume to later days. Original assumptions
+  remain in audit detail. Saved refreshed cases embed their exact observations;
+  replay copies the bundle and never updates saved evidence.
+- Maintenance events retain their own vintage. New actuals read matching-horizon
+  risk evidence offline; missing evidence is flagged. The existing provisional
+  50% conversion, operating persistence and recovery sensitivities are unchanged.
+  Neither operational recovery nor capacity-to-gas conversion is validated here.
+
+## Demonstration and validation
+
+| Case | Same workbook forecast mcm/d | Actuals through | Observed mean mcm/d |
+|---|---:|---|---:|
+| Frozen original case | {demo[0]['forecast_mcm_d']:.6f} | {demo[0]['actuals_through']} | {demo[0]['actual_mtd_mcm_d']:.6f} |
+| Explicit synthetic third-day fixture | {demo[1]['forecast_mcm_d']:.6f} | {demo[1]['actuals_through']} | {demo[1]['actual_mtd_mcm_d']:.6f} |
+
+Frozen conditional month-end is **336.974909**, target **−0.899265** mcm/d.
+The third-day fixture uses an invented 335 solely to test the boundary; it is
+not a live observation or an operational forecast. Its matching-horizon risk
+history is absent. The qualified CSV/JSON distinguishes its calendar-only
+scenario from a complete risk-adjusted outlook; no zero-risk conclusion follows.
+
+The broad candidate run executed **{broad['tests_run']} tests**, with **4 failures
+and {len(broad['skipped'])} fixture-dependent skips**. Two tests expected automatic
+file activation, superseded by explicit reload; these now verify pinning before
+reload and activation afterwards. One failure exposed an in-memory mutation on
+replay, now fixed. All three pass in the **final {repair['tests_run']}-test focused
+recheck**, including the new actuals suite. One unresolved existing local-vintage
+mismatch remains: `LocalNovemberTests.test_source_to_metric_and_conditional_recommendations`
+reconstructs **14 mapped fields** from the latest saved capture while expecting
+the frozen **16**. The exact handoff regression passes separately. No historical
+fixture or production method was changed to force a pass. A clean full run on
+the final tree is **not claimed**; the full suite was not repeated after the final
+bounded pin/replay hardening.
+
+Protected flow arithmetic: **51/51 frozen and 50/50 present current cases passed**.
+No missing 51st current case was invented. Focused checks cover scope/units,
+day/timezone/publication exclusion, gaps/duplicates/revisions, TTL/failure fallback,
+immutable replay, leap-month weighting, exact November numbers, four trace dates,
+unchanged forecast/calendar, small manual selection through refresh/navigation,
+dated-loss consumption and forecast upgrade without a new maintenance calculation.
+
+Actual visual QA used existing **headless Edge/Chromium via CDP** (Playwright is
+not installed), with an isolated profile and review state. The first sandboxed
+GPU process crashed; an approved outside-sandbox run succeeded. Captured and
+inspected Production at **1366px and 900px**, the table before/after Use recommended
+changes, and Draugen's source-aware history. Selected totals survived visiting
+Draugen and returning to Production. The final browser check recorded **zero
+console errors and zero runtime errors**. Live/error provider UI was not exercised
+against a verified live production source; unavailable-source state was inspected
+and response failures were tested deterministically. Row-button Inspect behaviour
+is covered by existing app tests; this browser check used native page navigation.
+
+## Source / Git safety and changed files
+
+Branch `{before['branch']}`, HEAD `{before['head']}`. **No stage, commit or push.**
+Index bytes/entries, original workbooks, all pre-existing review files/database,
+registrations/captures and protected flows/formula files matched the before
+receipt. Pre-existing dirty work is retained. A legacy mocked dashboard harness
+created one new historical-context pin in shared review state; it was verified
+absent before this task and archived byte-for-byte under this isolated run.
+Automatic pinning of provided in-session bundles was removed. No prior file was
+replaced or deleted. Details: `safety.json`, `harness-isolation.json`,
+`final-receipt.json`. All new runtime evidence remains inside Git-excluded outputs.
+
+Production SHA256: `{original_safety['source_hashes']['excel_files/Norwegian production model.xlsx']}`
+
+Flows SHA256: `{original_safety['source_hashes']['excel_files/Norwegian flows model.xlsx']}`
+
+Exact source/test changes:
+'''+''.join('- `'+name+'`\n' for name in files)+'''
+Generated audit scripts, receipts, demonstrations, screenshots and this handoff
+are confined to `outputs/norway_actuals_integration/20261103-01/`; no source
+workbooks or browser profiles are included in the compact ZIP.
+
+Run the focused suite from the repo with the required interpreter:
+
+```powershell
+& 'C:/Users/martell.brighten/Documents/repos/.envs/env1.0/python.exe' -B -m unittest norway.tests.test_production_actuals -v
+```
+
+**Next approval gate:** obtain the candidate's documented constituent coverage,
+net boundary, timezone/gas-day and completeness/publication rules; reconcile
+additional same dates including a revision/missing-day case. Alternatively obtain
+a different exact verified production SID. Field live history needs exact NPD
+field IDs and publication-vintage checks. Enable only after that evidence supports
+the existing workbook comparison measure. No forecast-method change is proposed.
+'''
+(OUT/'report.md').write_text(text,encoding='utf-8')
+names=['report.md','final-receipt.json','safety.json','harness-isolation.json','final-changed-files.json','source-contract-audit.json',
+    'demonstration.csv','demonstration.json','protected-flows.json','full-tests.json','repair-final-tests.json',
+    'full-tests.log','repair-final-tests.log','final-implementation.diff']+visual['screenshots']
+with zipfile.ZipFile(OUT/'actuals-integration-evidence.zip','x',compression=zipfile.ZIP_DEFLATED) as z:
+    for name in names:z.write(OUT/name,name)
+    for name in files:z.write(ROOT/name,'code/'+name)
+manifest={name:sha(OUT/name) for name in names}
+with (OUT/'manifest.json').open('x',encoding='utf-8') as f:json.dump(manifest,f,indent=2)
+print('Final report, receipt and compact ZIP written; protected originals/index unchanged.')

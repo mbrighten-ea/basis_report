@@ -1,0 +1,218 @@
+"""Checks for the delivered read-only audit, NOT for an implemented new engine.
+
+Snapshot tests intentionally pin the uploaded workbook's exact hash and values.
+Do not weaken them to accommodate another workbook; create a new fixture instead.
+"""
+import calendar
+import csv
+import datetime as dt
+import hashlib
+import json
+from pathlib import Path
+import statistics
+
+import pytest
+
+from diagnose_fields import (
+    additive_tail, aggregate_terms, family_of, month_index,
+    numeric, observed_history, references, trend,
+)
+from screen_fields import assess
+
+ROOT = Path(__file__).resolve().parent
+EXPECTED_HASH = '4a90b6e0a511e6cba6ddc1bfe263c4edbd29e31bff974319959b14d93e956d33'
+
+
+@pytest.fixture(scope='module')
+def evidence():
+    return json.loads((ROOT / 'field_evidence.json').read_text(encoding='utf-8'))
+
+
+@pytest.fixture(scope='module')
+def fields(evidence):
+    return {field['column']: field for field in evidence['fields']}
+
+
+@pytest.mark.parametrize('value,expected', [
+    (0, True), (1.2, True), (-1.2, True), (None, False),
+    (True, False), ('#N/A', False), (float('nan'), False), (float('inf'), False),
+])
+def test_numeric_semantics(value, expected):
+    assert numeric(value) is expected
+
+
+def test_sum_expansion():
+    assert references('=SUM(L465,Q465,AC465:AE465)', 465) == [
+        'L465','Q465','AC465','AD465','AE465']
+
+
+def test_unknown_aggregate_fails():
+    with pytest.raises(ValueError):
+        references('=SUM(IF(A1,1,2))', 465)
+
+
+def test_duplicate_subtraction_is_retained():
+    result = aggregate_terms('HN1', {'A1','B1'},
+                             {'H1':'=SUM(A1,B1)','HN1':'=H1-B1-B1'}, 1)
+    assert result['A1'] == 1
+    assert result['B1'] == -1
+
+
+def test_aggregate_cycle_fails():
+    with pytest.raises(ValueError):
+        aggregate_terms('A1', {'C1'}, {'A1':'=B1','B1':'=A1'}, 1)
+
+
+@pytest.mark.parametrize('formula,expected', [
+    ('=IF(A1,1,0)+5', 5.0), ('=MAX(A1-B1,0)-2', -2.0),
+    ('=SUM(A1:B1)', None), (None, None),
+])
+def test_manual_offset_parse(formula, expected):
+    assert additive_tail(formula) == expected
+
+
+def test_decline_projection():
+    history = [{'date':dt.datetime(2026,i,1),'rate':20-i} for i in range(1,7)]
+    result = trend(history, 6, dt.datetime(2026,8,1))
+    assert result['slope_mcm_d_per_month'] == -1
+    assert result['projected_mcm_d'] == 12
+    assert result['consecutive_months'] is True
+
+
+def test_insufficient_history():
+    assert trend([], 6, dt.datetime(2026,10,1)) is None
+
+
+def test_duplicate_months_fail():
+    history = [{'date':dt.datetime(2026,1,1),'rate':i} for i in range(3)]
+    with pytest.raises(ValueError):
+        trend(history, 3, dt.datetime(2026,10,1))
+
+
+def test_missing_months_are_flagged():
+    history = [{'date':dt.datetime(2026,i,1),'rate':2.0} for i in [1,2,5]]
+    assert not trend(history,3,dt.datetime(2026,10,1))['consecutive_months']
+
+
+def test_leap_year_conversion_and_zero():
+    raw = {'A1':0.29,'A2':0.0}
+    dates = [(1,dt.datetime(2024,2,1)),(2,dt.datetime(2024,3,1))]
+    result = observed_history(raw,dates,['A'],dt.datetime(2024,4,1))
+    assert result[0]['rate'] == pytest.approx(10)
+    assert result[1]['rate'] == 0
+
+
+def test_missing_group_component_is_not_zero():
+    result = observed_history({'A1':0.3}, [(1,dt.datetime(2026,1,1))],
+                              ['A','B'],dt.datetime(2026,3,1))
+    assert result == []
+
+
+def test_target_month_not_used_as_history():
+    date = dt.datetime(2026,10,1)
+    assert observed_history({'A1':1.0}, [(1,date)], ['A'], date) == []
+
+
+def test_snapshot_identity(evidence):
+    manifest = json.loads((ROOT/'inventory.json').read_text())
+    assert manifest['sha256'] == EXPECTED_HASH
+    assert manifest['sha256_after'] == EXPECTED_HASH
+    assert evidence['source_hash'] == EXPECTED_HASH
+
+
+def test_all_components_scanned(evidence):
+    assert len(evidence['fields']) == 133
+    assert len({f['cell'] for f in evidence['fields']}) == 133
+    assert sum(numeric(f['forecast_mcm_d']) and f['forecast_mcm_d']>0
+               for f in evidence['fields']) == 67
+    assert sum(numeric(f['forecast_mcm_d']) and f['forecast_mcm_d']>0
+               and f['pipeline_coefficient']>0 for f in evidence['fields']) == 60
+
+
+def test_aggregate_arithmetic(evidence):
+    values = evidence['aggregate_checks']
+    assert values['H_cached'] == pytest.approx(values['H_recomputed'],abs=1e-9)
+    assert values['HN_cached'] == pytest.approx(values['HN_recomputed'],abs=1e-9)
+
+
+def test_route_exclusions_and_duplicate(fields):
+    assert fields['GD']['pipeline_coefficient'] == 0  # LNG not pipeline.
+    assert fields['BC']['pipeline_coefficient'] == 0  # Workbook exclusion, not physical conclusion.
+    assert fields['EB']['pipeline_coefficient'] == -1
+
+
+def test_aasta_decline_is_not_misread_as_outage(fields):
+    field = fields['AC']
+    assert field['maintenance']['deduction_mcm_d'] == 0
+    assert all(x['slope_mcm_d_per_month'] < 0 for x in field['trends'].values())
+    values = [x['projected_mcm_d'] for x in field['trends'].values()]
+    assert min(values) < field['forecast_mcm_d'] < max(values)
+
+
+def test_heidrun_current_branch_and_reconciliation(fields):
+    field = fields['AQ']; maintenance = field['maintenance']
+    assert maintenance['source_cell'] == 'maintenance!I96'
+    assert maintenance['deduction_mcm_d'] == pytest.approx(1.4784946236559133)
+    assert 'historical fallback inactive' in maintenance['construction']
+    assert maintenance['gross_mcm_d']-maintenance['deduction_mcm_d'] == pytest.approx(field['forecast_mcm_d'])
+
+
+def test_manual_offsets_are_not_lost(fields):
+    assert fields['GK']['additive_manual_mcm_d'] == 5
+    assert fields['FU']['additive_manual_mcm_d'] == 2.5
+    assert fields['CV']['additive_manual_mcm_d'] == 0.5
+    assert fields['BL']['maintenance']['gross_manual_tail'] == -2
+    assert fields['BI']['maintenance']['deduction_manual_tail'] == -4
+
+
+def test_gina_direction_requires_downward_review(fields):
+    field = fields['AI']
+    assert field['maintenance']['deduction_mcm_d'] == 0
+    assert all(x['slope_mcm_d_per_month'] < 0 for x in field['trends'].values())
+    assert field['forecast_mcm_d'] > max(x['projected_mcm_d'] for x in field['trends'].values())
+
+
+def test_diagnostics_do_not_silently_authorise_adjustments(fields):
+    for field in fields.values():
+        assert assess(field,'2026-10')['decision'] == 'diagnostic review only; no automatic adjustment authorised'
+
+
+def test_future_and_manual_components_not_faked_as_observed(fields):
+    assert fields['GN']['forecast_mcm_d'] == 0
+    assert fields['GN']['start_date'].startswith('2027-10-01')
+    assert fields['GR']['family'] == 'manual_constant'
+
+
+def test_published_rates_can_lag_current_month(fields):
+    assert fields['GK']['latest_actual_month'] == '2026-08'
+    assert fields['FM']['latest_actual_month'] == '2026-04'
+
+
+def test_targeted_quantities_reconcile():
+    checks = json.loads((ROOT/'targeted_checks.json').read_text())
+    assert checks['halten_generic_profile_sensitivity']['alternative_mcm_d'] == pytest.approx(8.746359920260412)
+    assert checks['ormen_deduction']['effective_minus_source_mcm_d'] == pytest.approx(-0.58021653065469)
+    assert checks['troll_annual_volume']['difference_bcm'] == pytest.approx(0.01425732971654)
+
+
+def test_reference_comparison_has_fixed_information_boundary():
+    with (ROOT/'historical_errors.csv').open(encoding='utf-8-sig') as handle:
+        rows = list(csv.DictReader(handle))
+    assert rows
+    groups = {}
+    for row in rows:
+        target = dt.datetime.fromisoformat(row['target_month']+'-01')
+        latest = dt.datetime.fromisoformat(row['last_input_month']+'-01')
+        assert month_index(target)-month_index(latest) >= 2
+        groups.setdefault((row['field'],row['target_month']),set()).add(row['method'])
+    assert all(len(methods)==4 for methods in groups.values())
+    assert len(groups)==1087
+
+
+def test_raw_source_coverage_bridge():
+    coverage = json.loads((ROOT/'source_coverage.json').read_text(encoding='utf-8'))
+    assert coverage['observed_month']=='2026-08'
+    assert coverage['raw_sum_mcm_d']==pytest.approx(341.64393548387096)
+    assert coverage['workbook_minus_raw_mcm_d']==pytest.approx(coverage['explained_difference_mcm_d'])
+    assert len(coverage['unmapped_positive_sources'])==5
+    assert {row['field'] for row in coverage['mapped_component_differences']}=={'EIRIN','SYMRA','VERDANDE'}

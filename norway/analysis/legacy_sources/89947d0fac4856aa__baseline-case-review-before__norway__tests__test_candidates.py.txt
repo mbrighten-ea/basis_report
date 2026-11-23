@@ -1,0 +1,375 @@
+"""Synthetic rule fixtures, plus read-only checks on the registered private vintage.
+
+Synthetic observations are explicitly fabricated test inputs, never replay evidence.
+"""
+import calendar
+import copy
+import json
+import unittest
+from datetime import date
+from unittest.mock import patch
+
+from norway import candidate_rules as rules, candidates, maintenance, production, profiles
+from norway.workbooks import cell, digest, month_row, opened
+
+
+def shifted(month, amount):
+    n = rules.index(month) + amount - 1
+    return f'{n // 12:04}-{n % 12 + 1:02}'
+
+
+def fixture(month='2026-10', day=15, values=(6.,), factor=1., observations=True):
+    """Small workbook-equivalent synthetic model with independently named fields."""
+    sheet, raw = {}, {}
+    book = {'sheets': {production.SHEET: sheet, 'NPD_raw': raw}, 'observation_publications': {}}
+    def put(target, address, value, formula=None, yellow=False):
+        target[address] = {'value': value, 'formula': formula, 'fill': {'rgb': 'FFFFFF00'} if yellow else {}}
+    cols = ['J', 'K', 'M', 'N'][:len(values)]
+    for r in range(63, 103):
+        m = shifted(month, r - 100)
+        days = calendar.monthrange(int(m[:4]), int(m[5:7]))[1]
+        put(sheet, f'E{r}', m + '-01T00:00:00')
+        put(sheet, f'D{r}', days)
+        put(raw, f'D{r}', m + '-01T00:00:00')
+        for i, (col, value) in enumerate(zip(cols, values)):
+            rc = chr(ord('E') + i)
+            name = f'Synthetic field {i}'
+            put(sheet, f'{col}23', name)
+            put(raw, f'{rc}5', name)
+            put(sheet, f'{col}6', shifted(month, -30) + '-01')
+            put(sheet, 'D12', 'Max m3/d')
+            put(sheet, f'{col}12', 15.)
+            historic = 9. + (r % 3 - 1) * .3
+            if r < 99 and observations:
+                put(raw, f'{rc}{r}', historic * days / 1000)
+                put(sheet, f'{col}{r}', historic, f'=NPD_raw!{rc}{r}/D{r}*1000')
+                book['observation_publications'][f'NPD_raw!{rc}{r}'] = shifted(m, 1) + '-05'
+            else:
+                rate = value if r == 100 else 10.
+                put(sheet, f'{col}{r}', rate, f'={rate}+0', True)
+    formulas = {c: '=0' for c in production.AGGREGATES}
+    formulas.update(HB='=' + '+'.join(f'{c}100' for c in cols), HG='=HB100',
+                    HN=f'=HG100*{factor}', HM='=HN100*D100/1000')
+    total = sum(values)
+    for col, f in formulas.items():
+        value = total if col in ('HB', 'HG') else total * factor if col == 'HN' else total * factor * cell(book, production.SHEET, 'D100') / 1000 if col == 'HM' else 0.
+        put(sheet, f'{col}100', value, f)
+    fields = production.registry(book, 100)
+    for f in fields:
+        f['profile_diagnostics'] = profiles.inspect(book, 100, f, month + f'-{day:02}')
+        f['operational_evidence'] = {'matching_events': [], 'event_read_available': True, 'coverage_warnings': []}
+    d = production.diagnostics(total * factor, total * factor + 4., month, [month + f'-{n:02}' for n in range(1, day + 1)])
+    evidence = {'field_maintenance': []}
+    return book, fields, d, evidence
+
+
+def run(f, residual=4., **kwargs):
+    book, fields, d, evidence = f
+    result = candidates.generate(book, 100, d, fields, evidence,
+        {'difference_from_workbook_mcm_d': residual}, **kwargs)
+    return [s for s in result if s.get('changes')]
+
+
+def maintenance_fixture(effective=4., source=2., gross=10.):
+    f = fixture(values=(max(gross - effective, 0.),))
+    sheet = f[0]['sheets'][production.SHEET]
+    sheet['J100']['formula'] = '=MAX(P100-Q100,0)'
+    sheet['P100'] = {'value': gross, 'formula': None}
+    sheet['Q100'] = {'value': effective, 'formula': f'=2{effective-2:+g}', 'fill': {'rgb':'FFFFFF00'}}
+    for row in (99, 101):
+        sheet[f'Q{row}'] = {'value':0., 'formula':None}
+    f[1][:] = production.registry(f[0], 100)
+    d = {'field': f[1][0]['field'], 'column':'J', 'net_cell': production.SHEET+'!J100',
+         'net_formula':'=MAX(P100-Q100,0)', 'deduction_cell':production.SHEET+'!Q100',
+         'deduction_formula':sheet['Q100']['formula'], 'verified':True, 'manual_driver_supported':True,
+         'gross_mcm_d':gross, 'effective_deduction_mcm_d':effective, 'manual_offset_mcm_d':effective-2,
+         'source_assumption_mcm_d':source, 'source_model_difference_mcm_d':effective-source,
+         'source_cell':'maintenance!B100', 'source_sid':'synthetic/monthly/unavailable_capacity'}
+    f[3]['field_maintenance'] = [d]
+    return f
+
+
+class CandidateRulesTests(unittest.TestCase):
+    def test_calendar_direction_remaining_days_and_reproducibility(self):
+        for month in ('2026-01', '2026-07', '2026-10', '2026-12', '2028-02'):
+            for day in (2, 15, 27):
+                for residual, current in ((4., 6.), (-4., 14.)):
+                    with self.subTest(month=month, day=day, residual=residual):
+                        f = fixture(month, day, (current,))
+                        before = copy.deepcopy(f[0])
+                        result = run(f, residual)
+                        self.assertTrue(result)
+                        self.assertEqual(result, run(f, residual))
+                        self.assertEqual(f[0], before)
+                        for s in result:
+                            self.assertGreater(s['gassco_change_mcm_d'] * residual, 0)
+                            # An evidence endpoint can coincide with the residual;
+                            # the broad comparison never sizes itself to that target.
+                            if s.get('package_type') != 'Broad-coverage':
+                                self.assertNotEqual(s['unexplained_residual_mcm_d'], 0.)
+                            self.assertIn(date.fromisoformat(month + '-01').strftime('%B'), s['field_evaluations'][0]['reason_for_review'])
+                            self.assertIsNone(s['field_evaluations'][0]['field_remaining_days_rate_mcm_d'])
+
+    def test_full_universe_new_fields_and_unsafe_input_exclusion(self):
+        f = fixture(values=(6., 6., 6., 6.))
+        self.assertEqual(len(f[1]), 4)
+        self.assertEqual(len([s for s in run(f, 30.) if s['priority'] == 1]), 4)
+        f[0]['sheets'][production.SHEET]['K100']['fill'] = {}
+        f[1][:] = production.registry(f[0], 100)
+        run(f)
+        k = next(x for x in f[1] if x['column'] == 'K')
+        self.assertFalse(k['candidate_diagnostics']['eligible'])
+        self.assertTrue(k['candidate_diagnostics']['exclusions'])
+
+    def test_no_duplicate_derived_components(self):
+        f = fixture(values=(6., 6.))
+        f[0]['sheets'][production.SHEET]['K100']['formula'] = '=J100+0'
+        f[1][:] = production.registry(f[0], 100)
+        self.assertFalse(run(f))
+        self.assertTrue(all(not x['candidate_diagnostics']['eligible'] for x in f[1]))
+        # The dependency must also be detected through a cached intermediate.
+        f[0]['sheets'][production.SHEET]['K100']['formula'] = '=P100+0'
+        f[0]['sheets'][production.SHEET]['P100'] = {'value':6., 'formula':'=J100'}
+        f[1][:] = production.registry(f[0], 100)
+        self.assertFalse(run(f))
+
+    def test_shared_cached_production_helper_requires_independent_mapping(self):
+        f = fixture(values=(6.,6.))
+        for col in ('J','K'):
+            f[0]['sheets'][production.SHEET][f'{col}100']['formula'] = '=P100+0'
+        f[0]['sheets'][production.SHEET]['P100'] = {'value':6.,'formula':None}
+        f[1][:] = production.registry(f[0],100)
+        self.assertFalse(run(f))
+        self.assertTrue(all(not x['independent_accounting'] for x in f[1]))
+
+    def test_no_change_and_opposing_evidence(self):
+        f = fixture()
+        self.assertFalse(run(f, 0.))
+        self.assertFalse(run(f, -4.))  # The dip cannot justify a downward revision.
+        self.assertFalse(run(f, .001))  # Below numerical/display effect precision.
+        result = run(f, .2)
+        self.assertTrue(result)
+        self.assertLess(abs(result[0]['gassco_change_mcm_d']), .2)
+        f[2]['remaining_days'] = 0
+        self.assertFalse(run(f))
+
+    def test_actual_sensitivity_and_exact_input_mapping(self):
+        for factor in (.5, 2., -1.):
+            with self.subTest(factor=factor):
+                f = fixture(factor=factor)
+                residual = 4. if factor > 0 else -4.
+                s = run(f, residual)[0]
+                e = s['field_evaluations'][0]
+                self.assertAlmostEqual(s['gassco_change_mcm_d'], e['field_change_mcm_d'] * factor)
+                self.assertAlmostEqual(s['changes'][0]['after'], e['field_change_mcm_d'])
+                self.assertTrue(e['adjustment_range']['locally_linear'])
+                self.assertLessEqual(e['field_change_mcm_d'], e['adjustment_range']['maximum_change_mcm_d'])
+
+    def test_limits_and_known_operating_restrictions(self):
+        f = fixture()
+        f[1][0]['verified_operating_limits'] = {'maximum_mcm_d': 6.8, 'evidence': 'Synthetic test capacity'}
+        s = run(f)[0]
+        self.assertLessEqual(s['field_evaluations'][0]['proposed_output_mcm_d'], 6.8)
+        f[1][0]['verified_operating_limits']['maximum_mcm_d'] = 6.
+        self.assertFalse(run(f))
+        del f[1][0]['verified_operating_limits']
+        f[1][0]['operational_evidence']['matching_events'] = [{'asset': 'Synthetic restriction'}]
+        self.assertEqual(run(f)[0]['adjustment_outcome'], 'Conditional candidate')
+
+    def test_event_publication_and_month_overlap_filter(self):
+        for event in ({'asset':'Future period','start':'2026-12-01','end_inclusive':'2026-12-20'},
+                      {'asset':'Not yet published','publication_at':'2026-10-20','start':'2026-10-19','end_inclusive':'2026-10-25'}):
+            f = fixture()
+            f[1][0]['operational_evidence']['matching_events'] = [event]
+            self.assertTrue(run(f))
+        f = fixture()
+        f[2]['review_as_of'] = '2026-10-31'
+        self.assertFalse(run(f))
+
+    def test_monotone_depletion_and_new_start_are_not_isolated_dips(self):
+        for previous, current, following in ((10., 9., 8.), (2., 6., 10.)):
+            f = fixture(values=(current,))
+            for r, v in ((99, previous), (101, following)):
+                f[0]['sheets'][production.SHEET][f'J{r}']['value'] = v
+            run(f)
+            tests = f[1][0]['candidate_diagnostics']['tests']
+            self.assertFalse(any(t['rule_id'] == 'PROFILE_EXTREMUM' and t['triggered'] for t in tests))
+        f = fixture()
+        f[1][0]['profile_diagnostics']['operating_trend_review']['production_start'] = '2026-10-01'
+        self.assertFalse(any(s['rule_id'] == 'PROFILE_EXTREMUM' for s in run(f)))
+
+    def test_publication_cutoffs_and_forecasts_never_become_observations(self):
+        f = fixture()
+        d = f[1][0]['profile_diagnostics']
+        self.assertTrue(all(p['month'] < '2026-10' for p in d['history'] if p['observed_mcm_d'] is not None))
+        self.assertTrue(all(p['observed_mcm_d'] is None for p in d['history'] if p['month'] >= '2026-10'))
+        for key in f[0]['observation_publications']:
+            f[0]['observation_publications'][key] = '2026-11-01'
+        revised = profiles.inspect(f[0], 100, f[1][0], '2026-10-15')
+        self.assertFalse(any(p['observed_mcm_d'] is not None for p in revised['history']))
+        f[1][0]['profile_diagnostics'] = revised
+        self.assertFalse(any(s['rule_id'] == 'OPERATING_FLEXIBILITY' for s in run(f)))
+        self.assertFalse(run(f, snapshot_available_at='2026-10-19'))
+
+    def test_forecast_only_has_profile_test_but_no_historical_flexibility(self):
+        f = fixture(observations=False)
+        self.assertEqual(run(f)[0]['rule_id'], 'PROFILE_EXTREMUM')
+        self.assertFalse(f[1][0]['candidate_diagnostics']['operating_range']['usable'])
+
+    def test_verified_field_actuals_are_required_for_remaining_rate(self):
+        f = fixture(day=15)
+        f[1][0]['current_month_actuals'] = {'daily_mcm_d': {f'2026-10-{n:02}': 7. for n in range(1,16)},
+            'independent_source': 'Synthetic test meter', 'unit': 'mcm/d', 'available_at': '2026-10-15'}
+        e = run(f)[0]['field_evaluations'][0]
+        self.assertAlmostEqual(e['field_remaining_days_rate_mcm_d'], (e['proposed_output_mcm_d'] * 31 - 7 * 15) / 16)
+        self.assertTrue(e['field_actuals_verified'])
+        del f[1][0]['current_month_actuals']['daily_mcm_d']['2026-10-04']
+        self.assertIsNone(run(f)[0]['field_evaluations'][0]['field_remaining_days_rate_mcm_d'])
+
+    def test_known_field_actuals_veto_infeasible_remaining_deliverability(self):
+        f = fixture(day=27)
+        f[1][0]['verified_operating_limits'] = {'maximum_mcm_d':10., 'evidence':'Synthetic technical limit'}
+        f[1][0]['current_month_actuals'] = {'daily_mcm_d':{f'2026-10-{n:02}':1. for n in range(1,28)},
+            'independent_source':'Synthetic meter','unit':'mcm/d','available_at':'2026-10-27'}
+        self.assertFalse(run(f))
+        self.assertTrue(any('remaining-day' in p.get('feasibility',{}).get('constraint_reason','') for p in f[1][0]['candidate_diagnostics']['proposals']))
+
+    def test_multiple_changes_interactions_and_no_automatic_zero_balance(self):
+        f = fixture(values=(6., 6.))
+        result = run(f, 20.)
+        combo = next(s for s in result if s['label'] == 'Broad-coverage')
+        self.assertEqual(len(combo['changes']), 2)
+        self.assertAlmostEqual(combo['gassco_change_mcm_d'], 8.)
+        self.assertAlmostEqual(combo['evidence']['interaction_mcm_d'], 0.)
+        self.assertNotEqual(combo['unexplained_residual_mcm_d'], 0.)
+        # Add a nonlinear aggregate cap, preserving its baseline cache.
+        f[0]['sheets'][production.SHEET]['HN100']['formula'] = '=MIN(HG100,17)'
+        result = run(f, 20.)
+        combo = next(s for s in result if s['label'] == 'Broad-coverage')
+        self.assertAlmostEqual(combo['gassco_change_mcm_d'], 5.)
+        self.assertAlmostEqual(combo['evidence']['interaction_mcm_d'], -3.)
+
+    def test_no_api_or_llm_and_metrics_survive_json_export(self):
+        f = fixture()
+        with patch('norway.sources.connection', side_effect=AssertionError('No external access')):
+            result = run(f)
+        self.assertEqual(json.loads(json.dumps(result)), result)
+        self.assertEqual(result[0]['evidence']['rule_id'], 'PROFILE_EXTREMUM')
+        self.assertIn('calculation', result[0]['evidence']['metrics'])
+
+    def test_balancing_requires_operating_evidence_and_has_lesser_priority(self):
+        f = fixture(values=(8.5,))
+        # No profile extremum at this size, history supports a modest step.
+        s = run(f)[0]
+        self.assertEqual(s['rule_id'], 'OPERATING_FLEXIBILITY')
+        self.assertEqual(s['priority'], 2)
+        self.assertIn('balancing assumption', s['field_evaluations'][0]['reason_for_review'])
+        f[1][0]['operational_evidence']['event_read_available'] = False
+        self.assertEqual(run(f)[0]['adjustment_outcome'], 'Conditional candidate')
+
+    def test_balancing_discovery_is_independent_of_presumed_correction_selection(self):
+        f = fixture(values=(6.,8.5))
+        sheet = f[0]['sheets'][production.SHEET]
+        f[0]['observation_publications'] = {}  # Conditional operating evidence.
+        for row in range(76,99):
+            sheet[f'K{row}']['value'] = 14.
+            f[0]['sheets']['NPD_raw'][f'F{row}']['value'] = 14. * sheet[f'D{row}']['value'] / 1000
+        for row in (99,101):
+            sheet[f'K{row}'].update(value=8.5,formula='=8.5+0')
+        for field in f[1]:
+            field['profile_diagnostics'] = profiles.inspect(f[0],100,field,'2026-10-15')
+        result = run(f,4.1)
+        balance = next(s for s in result if s.get('rule_id')=='OPERATING_FLEXIBILITY')
+        self.assertAlmostEqual(balance['gassco_change_mcm_d'], 8.5*.25)
+        self.assertAlmostEqual(balance['field_evaluations'][0]['adjustment_range']['maximum_change_mcm_d'],8.5*.25)
+        balanced = next(s for s in result if s.get('package_type')=='Balanced')
+        self.assertLessEqual(balanced['gassco_change_mcm_d'], .75*4.1+1e-8)
+        self.assertEqual(balance['field_evaluations'][0]['manual_adjustment'],balance['changes'][0])
+
+    def test_recurrent_seasonal_pattern_suppresses_profile_flag(self):
+        f = fixture()
+        d = f[1][0]['profile_diagnostics']
+        # Explicit synthetic seasonal history: same 40% dip in two earlier years.
+        d['history'] = [{'month': f'{year}-{m}', 'observed_mcm_d': v} for year in (2024, 2025)
+                        for m, v in (('09', 10.), ('10', 6.), ('11', 10.))]
+        test = rules.profile(f[0], 100, f[1][0], d, None, rules.settings())
+        self.assertFalse(test['triggered'])
+        self.assertEqual(len(test['seasonal_ratios']), 2)
+
+    def test_maintenance_comparison_both_signs_and_maintenance_explained_dip(self):
+        for effective, source, residual in ((4.,2.,4.), (2.,4.,-4.)):
+            with self.subTest(effective=effective):
+                f = maintenance_fixture(effective, source)
+                s = run(f, residual)[0]
+                self.assertEqual(s['rule_id'], 'MAINTENANCE_COMPARISON')
+                self.assertAlmostEqual(s['gassco_change_mcm_d'], effective-source)
+                self.assertIn('source assumption', s['field_evaluations'][0]['reason_for_review'])
+                tests = f[1][0]['candidate_diagnostics']['tests']
+                self.assertFalse(any(t['rule_id']=='PROFILE_EXTREMUM' and t['triggered'] for t in tests))
+                self.assertFalse(run(f, -residual))
+        self.assertFalse(run(maintenance_fixture(4.,4.)))
+
+    def test_nonlinear_maintenance_floor_and_shared_driver_safety(self):
+        f = maintenance_fixture(4.,0.,2.)
+        s = run(f)[0]
+        self.assertAlmostEqual(s['gassco_change_mcm_d'], 2.)
+        self.assertFalse(s['field_evaluations'][0]['adjustment_range']['locally_linear'])
+        f[3]['field_maintenance'].append({**f[3]['field_maintenance'][0], 'column':'K'})
+        self.assertFalse(run(f))
+        with self.assertRaises(ValueError):
+            candidates.simulate(f[0],100,[{'cell':production.SHEET+'!Q100','after':-2.}], f[1],f[3]['field_maintenance'])
+
+
+class RegisteredCandidateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from norway.tests.reference import reference_opened
+            with reference_opened() as (record, books):
+                cls.record, cls.book = record, books['production']
+        except ValueError as exc:
+            raise unittest.SkipTest(str(exc))
+        cls.originals = {s['original_path']: digest(s['original_path']) for s in cls.record['sources'].values()}
+
+    @classmethod
+    def tearDownClass(cls):
+        assert cls.originals == {p: digest(p) for p in cls.originals}
+
+    def test_october_regressions_come_from_general_rules(self):
+        b = self.book
+        row = month_row(b, production.SHEET, 'E', '2026-10')
+        fields = production.registry(b, row)
+        evidence = maintenance.analyse(None, b, row, '2026-10', '2026-10-19')
+        d = production.diagnostics(cell(b, production.SHEET, f'HN{row}'), 331.2857894736842,
+            '2026-10', [f'2026-10-{n:02}' for n in range(1,20)])
+        # Explicit empty-event synthetic coverage isolates the operating-flexibility
+        # rule; this does not claim an independently observed absence of events.
+        for field in fields:
+            field['operational_evidence'] = {'matching_events': [], 'event_read_available': True, 'coverage_warnings': []}
+        result = candidates.generate(b, row, d, fields, evidence, {'difference_from_workbook_mcm_d': 8.})
+        mapped = {s['field_evaluations'][0]['column']: s for s in result if s.get('changes') and s['priority'] < 3}
+        self.assertEqual(mapped['GK']['rule_id'], 'PROFILE_EXTREMUM')
+        self.assertAlmostEqual(mapped['GK']['gassco_change_mcm_d'], 1.7433391095)
+        self.assertEqual(mapped['BI']['rule_id'], 'MAINTENANCE_COMPARISON')  # BJ is the deduction, BI the net field.
+        self.assertEqual(mapped['FU']['rule_id'], 'OPERATING_FLEXIBILITY')
+        # Names do not enter any calculation.
+        original = [(s.get('gassco_change_mcm_d'), s.get('rule_id')) for s in result]
+        for f in fields:
+            f['field'] = 'Renamed ' + f['column']
+        renamed = candidates.generate(b, row, d, fields, evidence, {'difference_from_workbook_mcm_d': 8.})
+        self.assertEqual(original, [(s.get('gassco_change_mcm_d'), s.get('rule_id')) for s in renamed])
+
+    def test_registered_months_are_snapshot_cases_not_historical_replays(self):
+        for month in ('2026-01', '2026-07', '2026-10', '2026-12'):
+            with self.subTest(month=month):
+                row = month_row(self.book, production.SHEET, 'E', month)
+                fields = production.registry(self.book, row)
+                self.assertGreater(len(fields), 100)
+                for f in fields:
+                    diagnostic = profiles.inspect(self.book, row, f, month + '-15')
+                    self.assertFalse(diagnostic['observation_boundary']['historical_as_of_backtest_supported'])
+                    self.assertTrue(all(p['month'] < month for p in diagnostic['history'] if p['observed_mcm_d'] is not None))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,16 @@
+"""Report output locations; no configuration or report calculations."""
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+
+
+def output_path(report, stem, value=None):
+    folder = ROOT / 'outputs' / report
+    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    path = (ROOT / value).resolve() if value else folder / f'{stem}-{stamp}.json'
+    if not path.is_relative_to(folder) or path.suffix != '.json':
+        raise ValueError(f'Output must be a JSON file inside outputs/{report}/')
+    if path.exists():
+        raise ValueError(f'Output already exists: {path.name}; choose a new filename')
+    return path

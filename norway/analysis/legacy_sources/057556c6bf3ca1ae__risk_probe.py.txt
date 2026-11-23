@@ -1,0 +1,30 @@
+"""Reuse saved reads; acquire only missing exact-horizon archived evidence locally."""
+import sys,json
+from pathlib import Path
+from unittest.mock import patch
+OUT=Path(__file__).parent
+ROOT=OUT.parents[2]
+sys.path.insert(0,str(ROOT))
+from norway import sources,maintenance,maintenance_forecast,production
+from norway.workbooks import DEFAULT_STATE
+read=sources.cached_read
+reads=[]
+def cached(state,category,identity,loader,force=False):
+    with sources.read_policy(False):
+        prior=read(DEFAULT_STATE,category,identity,loader)
+    if prior['available']:
+        reads.append({'identity':identity,'origin':'existing archive','retrieved_at':prior['retrieved_at']})
+        return prior
+    result=read(OUT/'risk-state',category,identity,loader)
+    reads.append({'identity':identity,'origin':'new read-only archive request',
+        'available':result['available'],'reason':result.get('reason'),'retrieved_at':result['retrieved_at']})
+    print(json.dumps(reads[-1]),flush=True)
+    return result
+with patch('norway.sources.cached_read',side_effect=cached):
+    result=maintenance.historical_forecast_data(OUT/'risk-state','2026-11','2026-11-03',27)
+d=production.diagnostics(337.87417330671866,324.0933333333333,'2026-11',
+    ['2026-11-01','2026-11-02','2026-11-03'])
+assessment=maintenance_forecast.assessment({'forecast_history':result},d)
+(OUT/'risk-probe.json').write_text(json.dumps({'history':result,'assessment':assessment,'reads':reads},indent=2),encoding='utf-8')
+print(json.dumps({'samples':len(result['samples']),'missing':result['missing'],
+    'estimate':{k:v for k,v in assessment['new_unplanned'].items() if k in ('supported','central_remaining_mcm_d','sample_count','method','sample_scope')}}))

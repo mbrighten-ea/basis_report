@@ -1,0 +1,21 @@
+import json,urllib.request,sys
+from pathlib import Path
+import websocket
+out=Path(__file__).parent
+p=max(out.glob('visual-profile-*/DevToolsActivePort'),key=lambda p:p.stat().st_mtime)
+port=p.read_text().splitlines()[0]
+page=next(p for p in json.load(urllib.request.urlopen('http://127.0.0.1:'+port+'/json')) if p.get('type')=='page' and ':8857/' in p.get('url',''))
+ws=websocket.create_connection(page['webSocketDebuggerUrl'],suppress_origin=True,timeout=10)
+if len(sys.argv)>1:
+    calls=[('Runtime.evaluate',{'expression':'document.querySelector("input[aria-label=Field]").focus()'}),
+        ('Input.dispatchKeyEvent',{'type':'keyDown','key':'a','code':'KeyA','modifiers':2,'windowsVirtualKeyCode':65}),
+        ('Input.dispatchKeyEvent',{'type':'keyUp','key':'a','code':'KeyA','modifiers':2,'windowsVirtualKeyCode':65}),
+        ('Input.insertText',{'text':'Duva'})]
+    for n,(method,params) in enumerate(calls,10):
+        ws.send(json.dumps({'id':n,'method':method,'params':params}))
+        while json.loads(ws.recv()).get('id')!=n:pass
+ws.send(json.dumps({'id':1,'method':'Runtime.evaluate','params':{'returnByValue':True,'expression':'({body:document.body.innerText.slice(-3500),selects:[...document.querySelectorAll("[data-testid=stSelectbox]")].map(e=>e.outerHTML.slice(0,1600)),options:[...document.querySelectorAll("[role=option]")].map(e=>e.innerText)})'}}))
+while True:
+    r=json.loads(ws.recv())
+    if r.get('id')==1:print(json.dumps(r,indent=2));break
+ws.close()

@@ -1,0 +1,52 @@
+from pathlib import Path
+out=Path(__file__).parent
+source=(out/'visual_check.py').read_text(encoding='utf-8')
+prefix=source.split("    if not any('327.411 mcm/d'")[0]
+tail=source[source.index('except Exception as exc:'):]
+steps='''    cdp('Emulation.setDeviceMetricsOverride',{'width':1366,'height':1000,'deviceScaleFactor':1,'mobile':False})
+    receipt['viewports']=[1366]
+    def type_input(expr,value):
+        js(expr+'.focus()')
+        cdp('Input.dispatchKeyEvent',{'type':'keyDown','key':'a','code':'KeyA','modifiers':2,'windowsVirtualKeyCode':65})
+        cdp('Input.dispatchKeyEvent',{'type':'keyUp','key':'a','code':'KeyA','modifiers':2,'windowsVirtualKeyCode':65})
+        cdp('Input.insertText',{'text':value})
+        cdp('Input.dispatchKeyEvent',{'type':'keyDown','key':'Tab','code':'Tab','windowsVirtualKeyCode':9})
+        cdp('Input.dispatchKeyEvent',{'type':'keyUp','key':'Tab','code':'Tab','windowsVirtualKeyCode':9})
+    receipt['original_waterfall']=waterfall()
+    count=refresh_count()
+    js('Array.from(document.querySelectorAll("a")).find(e=>e.innerText.trim()==="Fields").click()')
+    wait_js('Array.from(document.querySelectorAll("h2")).some(e=>e.innerText.trim()==="Fields") && !!document.querySelector("[data-testid=stSelectbox]")');stable()
+    def select_duva():
+        js('document.querySelector("input[aria-label=Field]").focus()')
+        cdp('Input.dispatchKeyEvent',{'type':'keyDown','key':'a','code':'KeyA','modifiers':2,'windowsVirtualKeyCode':65})
+        cdp('Input.dispatchKeyEvent',{'type':'keyUp','key':'a','code':'KeyA','modifiers':2,'windowsVirtualKeyCode':65})
+        cdp('Input.insertText',{'text':'Duva'})
+        wait_js('Array.from(document.querySelectorAll("[role=option]")).some(e=>e.innerText.trim()==="Duva")')
+        js('Array.from(document.querySelectorAll("[role=option]")).find(e=>e.innerText.trim()==="Duva").click()')
+        ready('Signed field change');stable()
+    select_duva()
+    delta='Array.from(document.querySelectorAll("[data-testid=stNumberInput]")).find(e=>e.innerText.includes("Signed field change")).querySelector("input")'
+    type_input(delta,'0.01')
+    button('Apply field change');ready('Applied to this draft');stable()
+    shot('duva-manual-apply.png')
+    button('Return to Production');ready('Recommended field changes');stable()
+    w=waterfall();receipt['manual_duva_waterfall']=w
+    if abs(w[4]+.01)>1e-8 or abs(w[5]-(w[3]-.01))>1e-8:raise RuntimeError('Manual Duva change not reflected in residual')
+    shot('duva-manual-waterfall.png')
+    js('Array.from(document.querySelectorAll("a")).find(e=>e.innerText.trim()==="Fields").click()')
+    ready('Signed field change');stable()
+    value=js(delta+'.value');receipt['reopened_signed_change']=value
+    if abs(float(value)-.01)>1e-8:raise RuntimeError('Field edit not preserved on reopening')
+    type_input(delta,'0')
+    button('Apply field change');ready('Applied to this draft');stable()
+    button('Return to Production');ready('Recommended field changes');stable()
+    w=waterfall();receipt['removed_manual_waterfall']=w
+    if abs(w[4])>1e-8 or abs(w[5]-w[3])>1e-8:raise RuntimeError('Zero manual edit did not remove its monthly effect')
+    button('Reset');stable()
+    receipt['reset_waterfall']=waterfall()
+    receipt['navigation_no_refresh']=refresh_count()==count
+    if not receipt['navigation_no_refresh']:raise RuntimeError('Field navigation refreshed provider')
+    receipt['performed']=True
+    ws.close()
+'''
+(out/'visual_fields.py').write_text(prefix+steps+tail,encoding='utf-8')

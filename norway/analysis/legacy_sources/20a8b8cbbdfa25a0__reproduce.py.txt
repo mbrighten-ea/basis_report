@@ -1,0 +1,27 @@
+"""Run from gas-reporting; current identities are mandatory, no live retrieval."""
+import argparse, json, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0,str(Path.cwd()))
+from norway import review, reporting, review_methods, flows
+from norway.workbooks import DEFAULT_STATE, ROOT, digest, opened
+parser=argparse.ArgumentParser()
+parser.add_argument('--identity',type=Path,default=Path(__file__).with_name('identity.json'))
+parser.add_argument('--output',type=Path,required=True)
+args=parser.parse_args();identity=json.loads(args.identity.read_text(encoding='utf-8'))
+output=args.output.resolve()
+if not output.is_relative_to(ROOT/'outputs'):raise ValueError('Use a new repository outputs directory')
+hashes={k:digest(p) for k,p in [('production',reporting.DEFAULT_PRODUCTION),('flows',reporting.DEFAULT_FLOWS)]}
+assert hashes=={k:v['sha256'] for k,v in identity['sources'].items()},'Current pair changed'
+assert review_methods.implementation_identity()==identity['method']['implementation_identity'],'Code identity changed'
+output.mkdir(exist_ok=False,parents=True)
+with patch('norway.sources.connection',side_effect=AssertionError('Live retrieval forbidden')) as network:
+    bundle=review.analyse(DEFAULT_STATE,identity['reporting_month'],identity['as_of'],identity['registration_id'])
+    with opened(DEFAULT_STATE,bundle['registration_id']) as (_,books):benchmark=flows.benchmark(books['flows'])
+    network.assert_not_called()
+recommendation=bundle['production']['recommended_package']
+for name,value in [('recommended-changes.json',recommendation),('flows-benchmark.json',benchmark)]:
+    (output/name).write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding='utf-8')
+assert hashes=={k:digest(p) for k,p in [('production',reporting.DEFAULT_PRODUCTION),('flows',reporting.DEFAULT_FLOWS)]}
+print(json.dumps({'target':recommendation['target_mcm_d'],'suggested':recommendation['recommended_total_mcm_d'],
+    'remaining':recommendation['remaining_mcm_d'],'flows_passed':sum(r['verified'] for r in benchmark),'flows_cases':len(benchmark)}))

@@ -1,0 +1,33 @@
+import json
+import shooju
+from norway import maintenance, sources
+from norway.workbooks import DEFAULT_STATE, ROOT
+
+conn = sources.connection()
+def load():
+    catalog = []
+    query = r'sid:gassco NOT sid:gassco\past_events'
+    for row in conn.scroll(query, fields=['unit', 'frequency', 'description', 'lifecycle_stage', 'source'], max_points=0, max_series=1500):
+        catalog.append({'sid': row['series_id'], 'fields': row.get('fields')})
+    snapshots = []
+    for cutoff in ('2025-10-19T23:59:59', '2025-11-07T23:59:59'):
+        rows = []
+        for row in conn.scroll(r'sid:gassco\past_events @asof:' + cutoff,
+                fields=['unit', 'frequency', 'source_obj', 'source_url', 'timezone'], df='2025-10-01',
+                dt='2025-10-31T23:59:59', max_points=-1, max_series=2000, serializer=shooju.pd_series):
+            points = row.get('points', {})
+            if any(float(v) > 0 for _,v in points.items() if v == v):
+                rows.append({'sid': row['series_id'], 'fields': row.get('fields'),
+                    'points': {str(k):float(v) for k,v in points.items() if v == v}})
+        snapshots.append({'cutoff':cutoff, 'rows':rows})
+    return {'catalog':catalog, 'event_snapshots':snapshots}
+r = sources.cached_read(DEFAULT_STATE, 'historical', {'study':'maintenance-archive-semantics-1'}, load)
+if not r['available']:
+    raise ValueError(r['reason'])
+data = r['data']
+(ROOT / '.agent/maintenance-archive-study.json').write_text(json.dumps(data, indent=2), encoding='utf-8')
+print('Gassco non-event catalogue', len(data['catalog']))
+print(json.dumps(data['catalog'][:45], indent=2))
+for snapshot in data['event_snapshots']:
+    print('Vintage', snapshot['cutoff'], 'positive event series', len(snapshot['rows']))
+    print(json.dumps([{k:v for k,v in row.items() if k != 'points'} for row in snapshot['rows'][:3]], indent=2))

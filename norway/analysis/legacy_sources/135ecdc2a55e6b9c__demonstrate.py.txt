@@ -1,0 +1,37 @@
+"""Recompute frozen, revised real and explicitly synthetic day-advance cases."""
+import sys,json
+from pathlib import Path
+ROOT=Path(__file__).resolve().parents[3]
+sys.path.insert(0,str(ROOT))
+from norway import production_actuals as actuals
+OUT=Path(__file__).parent
+bundle=json.loads((ROOT/'outputs/norway_screen_review/20261102-01/final-bundle.json').read_text())
+capture=json.loads((OUT/'history-capture.json').read_text())
+revisions=json.loads((OUT/'revision-captures.json').read_text())
+old_response=revisions[-1]['response']
+old=actuals.refresh(OUT/'demonstration-state',actuals.NATIONAL_SOURCE,'2026-11',
+    now='2026-11-03T11:03:21.196751+00:00',loader=lambda *args:old_response)
+new=actuals.refresh(OUT/'demonstration-state',actuals.NATIONAL_SOURCE,'2026-11',
+    now=capture['retrieved_at'],force=True,loader=lambda *args:capture['response'])
+synthetic_response={**old_response,'points':{**old_response['points'],'2026-11-03T00:00:00':335.}}
+synthetic=actuals.normalize(synthetic_response,actuals.NATIONAL_SOURCE,'2026-11','2026-11-04T12:00:00+00:00')
+results=[]
+for label,snapshot in [('Real original provider vintage',old['snapshot']),
+        ('Real later revision; no new complete day available',new['snapshot']),
+        ('Synthetic advance: 3 November = 335, not an observation',synthetic)]:
+    revised=actuals.attach(bundle,snapshot)
+    assert revised['sources']==bundle['sources']
+    assert revised['maintenance']['workbook_calendar']==bundle['maintenance']['workbook_calendar']
+    d=revised['production']['diagnostics'];out=revised['production']['conditional_forecast']
+    results.append({'case':label,'workbook_sha256':bundle['sources']['production']['sha256'],
+        'calendar_sha256':actuals.identity(bundle['maintenance']['workbook_calendar']),
+        'actuals_through':snapshot['observation_cutoff'],'snapshot_id':snapshot['snapshot_id'],
+        'actual_mtd_mcm_d':d['actual_mtd_mcm_d'],'workbook_forecast_mcm_d':d['forecast_mcm_d'],
+        'conditional_mcm_d':out['expected_month_end_mcm_d'],
+        'target_mcm_d':out['difference_from_workbook_mcm_d'],
+        'selected_mcm_d':0.,'residual_mcm_d':out['difference_from_workbook_mcm_d'],
+        'unknown_risk_supported':revised['maintenance']['selected_forecast']['new_unplanned']['supported'],
+        'unknown_full_month_change_mcm_d':out['maintenance_cases']['unknown_unplanned']['full_month_change_mcm_d'],
+        'revisions':snapshot.get('revisions',[])})
+with (OUT/'demonstration.json').open('x',encoding='utf-8') as f:json.dump(results,f,indent=2)
+print(json.dumps(results,indent=2))

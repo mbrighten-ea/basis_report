@@ -1,0 +1,305 @@
+"""Extract field forecast construction and descriptive historical references.
+
+This is a read-only research diagnostic, not a replacement forecast engine.
+It recognises this workbook's simple aggregate grammar and fails explicitly on
+an unknown aggregate expression. It does not evaluate arbitrary Excel formulas.
+"""
+from __future__ import annotations
+
+import argparse
+import calendar
+from collections import Counter
+import csv
+import datetime as dt
+import json
+import math
+from pathlib import Path
+import pickle
+import re
+import statistics
+
+from openpyxl.utils import column_index_from_string, get_column_letter
+
+
+def numeric(value: object) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def month_index(value: dt.datetime) -> int:
+    return value.year * 12 + value.month
+
+
+def column(address: str) -> str:
+    return re.sub(r"\d", "", address)
+
+
+def references(expression: str, row: int) -> list[str]:
+    """Expand current-row SUM terms. Do not infer fields from formatting alone."""
+    if not expression.startswith("=SUM(") or not expression.endswith(")"):
+        raise ValueError("Expected simple SUM aggregate: " + expression)
+    addresses = []
+    for token in expression[5:-1].split(","):
+        match = re.fullmatch(r"([A-Z]+)" + str(row)
+                             + r"(?::([A-Z]+)" + str(row) + r")?", token)
+        if match is None:
+            raise ValueError("Unsupported aggregate token: " + token)
+        first = column_index_from_string(match[1])
+        last = column_index_from_string(match[2] or match[1])
+        addresses.extend(get_column_letter(i) + str(row)
+                         for i in range(first, last + 1))
+    return addresses
+
+
+def aggregate_terms(cell: str, terminals: set[str], formulas: dict,
+                    row: int, stack: tuple = ()) -> Counter:
+    """Calculate signed terminal-cell coefficients, retaining duplicates."""
+    if cell in terminals:
+        return Counter({cell: 1})
+    if cell in stack:
+        raise ValueError("Aggregate dependency cycle: " + cell)
+    expression = formulas.get(cell, "")
+    if expression.startswith("=SUM("):
+        signed_cells = [(1, address) for address in references(expression, row)]
+    elif re.fullmatch(r"=[A-Z]+\d+(?:[-+][A-Z]+\d+)*", expression):
+        signed_cells = [(-1 if sign == "-" else 1, address)
+                        for sign, address in re.findall(
+                            r"([+-]?)([A-Z]+\d+)", expression[1:])]
+    else:
+        raise ValueError("Unrecognised aggregate " + cell + ": " + expression)
+    result = Counter()
+    for sign, address in signed_cells:
+        children = aggregate_terms(address, terminals, formulas, row, stack + (cell,))
+        for terminal, coefficient in children.items():
+            # Counter addition would discard negative/zero coefficients.
+            result[terminal] += sign * coefficient
+    return result
+
+
+def trend(history: list[dict], window: int, target: dt.datetime) -> dict | None:
+    """Descriptive robust linear reference, not a calibrated prediction interval."""
+    observations = history[-window:]
+    if len(observations) < window or window < 3:
+        return None
+    dates = [month_index(item["date"]) for item in observations]
+    values = [item["rate"] for item in observations]
+    if len(set(dates)) != len(dates):
+        raise ValueError("Duplicate historical month")
+    slopes = [(values[j] - values[i]) / (dates[j] - dates[i])
+              for i in range(window) for j in range(i + 1, window)]
+    slope = statistics.median(slopes)
+    origin = dates[-1]
+    # Centre dates to avoid subtracting two unnecessarily large numbers.
+    intercept = statistics.median(value - slope * (date - origin)
+                                  for value, date in zip(values, dates))
+    lead = month_index(target) - origin
+    return {
+        "months": [item["date"].strftime("%Y-%m") for item in observations],
+        "slope_mcm_d_per_month": slope,
+        "projected_mcm_d": max(0.0, intercept + slope * lead),
+        "last_anchored_mcm_d": max(0.0, values[-1] + slope * lead),
+        "consecutive_months": dates[-1] - dates[0] == window - 1,
+        "lead_months": lead,
+    }
+
+
+def family_of(expression: str | None, value: object) -> str:
+    expression = expression or ""
+    if "regression_Troll" in expression:
+        return "commercial_regression"
+    if "Depletion Profiles" in expression:
+        return "generic_age_profile"
+    if re.search(r"MAX\([A-Z]+\d+-[A-Z]+\d+,0\)", expression):
+        return "explicit_gross_minus_maintenance"
+    if "YEAR(" in expression:
+        return "annual_net_recurrence"
+    if expression.startswith("=AVERAGE("):
+        return "historical_average_net"
+    if numeric(value) and not expression:
+        return "manual_constant"
+    return "other_or_missing"
+
+
+def additive_tail(expression: str | None) -> float | None:
+    match = re.search(r"([+-])\s*(\d+(?:\.\d+)?)\s*$", expression or "")
+    if match is None:
+        return None
+    return float(match[2]) * (-1 if match[1] == "-" else 1)
+
+
+def observed_history(raw_values: dict, raw_dates: list, raw_columns: list[str],
+                     target: dt.datetime) -> list[dict]:
+    result = []
+    for row, date in raw_dates:
+        if date >= target or not raw_columns:
+            continue
+        volumes = [raw_values.get(col + str(row)) for col in raw_columns]
+        if not all(numeric(value) for value in volumes):
+            continue  # Missing components are not zero-filled.
+        volume = sum(volumes)
+        days = calendar.monthrange(date.year, date.month)[1]
+        result.append({
+            "date": date, "volume_bcm": volume,
+            "rate": volume * 1000 / days,
+            "source_cells": [f"NPD_raw!{col}{row}" for col in raw_columns],
+        })
+    return result
+
+
+def maintenance_decomposition(field: dict, values: dict, formulas: dict,
+                              maintenance_values: dict, source_headers: dict,
+                              source_row: int, target: dt.datetime) -> dict | None:
+    if field["family"] != "explicit_gross_minus_maintenance":
+        return None
+    match = re.search(r"MAX\(([A-Z]+\d+)-([A-Z]+\d+),0\)", field["formula"])
+    gross, deduction = match.groups()
+    deduction_formula = formulas.get(deduction)
+    result = {
+        "gross_cell": gross, "gross_mcm_d": values.get(gross),
+        "gross_formula": formulas.get(gross),
+        "deduction_cell": deduction, "deduction_mcm_d": values.get(deduction),
+        "deduction_formula": deduction_formula,
+        "gross_manual_tail": additive_tail(formulas.get(gross)),
+        "deduction_manual_tail": additive_tail(deduction_formula),
+    }
+    lookup = re.search(r"MATCH\(([A-Z]+)\$23,", deduction_formula or "")
+    source_name = values.get(lookup[1] + "23") if lookup else field["field"]
+    source_column = source_headers.get(str(source_name).upper())
+    if source_column:
+        result.update(
+            source_name=source_name,
+            source_cell=f"maintenance!{source_column}{source_row}",
+            source_capacity_mcm_d=maintenance_values.get(source_column + str(source_row)),
+        )
+    if "Y+1 maintenance_additions" in (deduction_formula or ""):
+        result["construction"] = "current source plus historical additions and any manual offset"
+    elif "INDEX(maintenance!" in (deduction_formula or ""):
+        # This snapshot's review month is E18; the < EDATE(E18,12) branch is active.
+        result["construction"] = "current source branch; historical fallback inactive in review month"
+    else:
+        result["construction"] = "unclassified deduction; inspect formula"
+    return result
+
+
+def run(root: Path) -> dict:
+    with (root / "_work" / "cells.pkl").open("rb") as handle:
+        sheets = pickle.load(handle)
+    production = sheets["Production mcm_d"]
+    values, formulas = production["values"], production["formulas"]
+    raw_values = sheets["NPD_raw"]["values"]
+    target = values["E18"]
+    row = next(int(address[1:]) for address, value in values.items()
+               if re.fullmatch(r"E\d+", address) and value == target
+               and int(address[1:]) > 23)
+    terminals = references(formulas["H" + str(row)], row)
+    coefficients = aggregate_terms("HN" + str(row), set(terminals), formulas, row)
+    raw_headers = {str(value).strip().upper(): column(address)
+                   for address, value in raw_values.items()
+                   if re.fullmatch(r"[A-Z]+5", address) and value is not None}
+    raw_dates = sorted((int(address[1:]), value)
+                       for address, value in raw_values.items()
+                       if re.fullmatch(r"D\d+", address) and isinstance(value, dt.datetime))
+    maintenance_values = sheets["maintenance"]["values"]
+    maintenance_row = next(int(address[1:]) for address, value in maintenance_values.items()
+                           if re.fullmatch(r"A\d+", address) and value == target)
+    maintenance_headers = {str(value).strip().upper(): column(address)
+                           for address, value in maintenance_values.items()
+                           if re.fullmatch(r"[A-Z]+26", address) and value is not None}
+    # Only these workbook-explicit groups are combined. No fuzzy alias matching.
+    groups = {"OSEBERG": [values.get(c + "23") for c in ["R", "S", "T"]],
+              "SLEIPNER": [values.get(c + "23") for c in ["BQ", "BR"]]}
+    fields = []
+    for cell in terminals:
+        col = column(cell)
+        name = str(values.get(col + "23") or col)
+        expression = formulas.get(cell)
+        raw_names = groups.get(name, [name])
+        raw_columns = [raw_headers[item.upper()] for item in raw_names
+                       if item and item.upper() in raw_headers]
+        if len(raw_columns) != len(raw_names):
+            raw_columns = []  # A partial group cannot represent the full field.
+        history = observed_history(raw_values, raw_dates, raw_columns, target)
+        field = {
+            "field": name, "column": col, "cell": "Production mcm_d!" + cell,
+            "forecast_mcm_d": values.get(cell), "formula": expression,
+            "family": family_of(expression, values.get(cell)),
+            "pipeline_coefficient": coefficients.get(cell, 0),
+            "start_date": values.get(col + "6"), "end_date": values.get(col + "11"),
+            "scale_input": values.get(col + "12"),
+            "parameters": {f"{col}{i}": {"value": values.get(f"{col}{i}"),
+                                         "formula": formulas.get(f"{col}{i}")}
+                           for i in [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14]},
+            "raw_history": history, "raw_scope": raw_names,
+            "raw_history_count": len(history),
+            "latest_actual_month": history[-1]["date"].strftime("%Y-%m") if history else None,
+            "latest_actual_mcm_d": history[-1]["rate"] if history else None,
+            "recent_median_3": statistics.median(x["rate"] for x in history[-3:]) if len(history) >= 3 else None,
+            "recent_median_6": statistics.median(x["rate"] for x in history[-6:]) if len(history) >= 6 else None,
+            "trends": {str(n): trend(history, n, target) for n in [3, 6, 12]},
+            "same_month_history": [x for x in history if x["date"].month == target.month
+                                   and target.year - 5 <= x["date"].year < target.year],
+            "workbook_profile": [{"month": values.get("E" + str(r)),
+                                  "value": values.get(col + str(r)),
+                                  "formula": formulas.get(col + str(r))}
+                                 for r in range(row - 12, row + 4)],
+            "additive_manual_mcm_d": additive_tail(expression),
+        }
+        field["maintenance"] = maintenance_decomposition(
+            field, values, formulas, maintenance_values, maintenance_headers,
+            maintenance_row, target,
+        )
+        reference = col + str(row - 12) if field["family"] == "annual_net_recurrence" else None
+        field["annual_reference_cell"] = reference
+        field["annual_reference_value"] = values.get(reference) if reference else None
+        fields.append(field)
+    result = {
+        "reporting_month": target.strftime("%Y-%m"), "production_row": row,
+        "source_hash": json.loads((root / "inventory.json").read_text())["sha256"],
+        "source_dates": "NPD observation months; original publication/retrieval vintages unavailable",
+        "scope": "All direct H components, including zero, future, ceased and non-pipeline components",
+        "fields": fields, "aggregate_coefficients": coefficients,
+        "aggregate_checks": {
+            "H_cached": values["H" + str(row)],
+            "H_recomputed": sum(values[a] for a in terminals if numeric(values.get(a))),
+            "HN_cached": values["HN" + str(row)],
+            "HN_recomputed": sum(values[a] * weight for a, weight in coefficients.items()
+                                 if numeric(values.get(a))),
+        },
+    }
+    (root / "field_evidence.json").write_text(
+        json.dumps(result, ensure_ascii=False, default=str, indent=2), encoding="utf-8"
+    )
+    rows = []
+    for field in fields:
+        maintenance = field["maintenance"] or {}
+        record = {key: field[key] for key in (
+            "field", "cell", "family", "forecast_mcm_d", "pipeline_coefficient",
+            "latest_actual_month", "latest_actual_mcm_d", "recent_median_3", "recent_median_6"
+        )}
+        record.update(
+            gross_mcm_d=maintenance.get("gross_mcm_d"),
+            embedded_deduction_mcm_d=maintenance.get("deduction_mcm_d"),
+            maintenance_source_capacity_mcm_d=maintenance.get("source_capacity_mcm_d"),
+            maintenance_construction=maintenance.get("construction"),
+            annual_reference=field["annual_reference_value"],
+            manual_addition_mcm_d=field["additive_manual_mcm_d"],
+            formula=field["formula"],
+        )
+        for window, reference in field["trends"].items():
+            record["slope_" + window] = reference["slope_mcm_d_per_month"] if reference else None
+            record["projection_" + window] = reference["projected_mcm_d"] if reference else None
+        rows.append(record)
+    with (root / "field_audit.csv").open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    print("Field components:", len(fields))
+    print("Families:", dict(Counter(field["family"] for field in fields)))
+    print("Aggregate checks:", result["aggregate_checks"])
+    return result
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parent)
+    run(parser.parse_args().output)

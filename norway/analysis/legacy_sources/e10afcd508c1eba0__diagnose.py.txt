@@ -1,0 +1,47 @@
+import sys, json
+from pathlib import Path
+from collections import Counter
+OUT=Path(__file__).parent
+ROOT=OUT.parents[2]
+sys.path.insert(0,str(ROOT))
+from norway import production_actuals, maintenance, sources, maintenance_forecast
+from norway.workbooks import DEFAULT_STATE
+
+internal=DEFAULT_STATE/'.state'
+marker=json.loads((internal/'active_workbooks.json').read_text())
+pins=sorted((internal/'forecast_bundles'/marker['registration']).glob('*.json'))
+print('marker',marker,'pins',len(pins))
+bundles={'original':json.loads((ROOT/'outputs/norway_screen_review/20261102-01/final-bundle.json').read_text())}
+if pins: bundles['pinned']=json.loads(pins[-1].read_text())
+receipt={}
+for name,b in bundles.items():
+    m=b['maintenance'];c=m.get('workbook_calendar',{})
+    receipt[name]={'registration':b['registration_id'],'run_id':b['run_id'],'as_of':b['requested_as_of'],
+        'workbooks':b['sources'],'calendar_sha':production_actuals.identity(c),'mapped_fields':c.get('mapped_fields'),
+        'maintenance_cutoff':m.get('as_of'), 'calendar_keys':list(c),
+        'days':[{ 'date':d,'baseline':c.get('daily_mcm_d',{}).get(d),
+            'fields':{r['field']:r.get('daily_net_mcm_d',{}).get(d) for r in c.get('mapping',[])},
+            'known_schedule':m.get('site_impact',{}).get('schedule_diagnostic',{}).get('daily',{}),
+            } for d in [f'2026-11-{n:02}' for n in (1,2,3,4,5,15,24,25,30)]],
+        'excluded_fields':[{k:r.get(k) for k in ('field','column','reason','quantified')} for r in c.get('unmapped',[])],
+        'daily_captures':m.get('daily_model_profiles',[])}
+    print(name,json.dumps({k:v for k,v in receipt[name].items() if k not in ('days','daily_captures')}))
+    print('baseline',[(r['date'],r['baseline']) for r in receipt[name]['days']])
+    print('risk original', {k:v for k,v in m.get('selected_forecast',{}).get('new_unplanned',{}).items() if k in ('central_remaining_mcm_d','sample_count','supported')})
+    print('history',len(m.get('forecast_history',{}).get('samples',[])))
+records=[]
+for p in (internal/'source_cache/historical').glob('*/*.json'):
+    r=json.loads(p.read_text());ident=r['identity'];reader=ident.get('reader','')
+    if reader in ('seasonal-forecast-sample-3','known-event-families-2') or 'archive' in reader:
+        records.append({'path':p.relative_to(ROOT).as_posix(),'identity':ident,'retrieved_at':r['retrieved_at']})
+print('cache readers',Counter(r['identity'].get('reader') for r in records))
+print('horizons',Counter(30-int(r['identity']['origin'][8:10]) for r in records if r['identity'].get('reader')=='seasonal-forecast-sample-3' and r['identity']['month'][5:7]=='11'))
+latest=production_actuals.latest(DEFAULT_STATE,production_actuals.NATIONAL_SOURCE,'2026-11')
+receipt['live_actuals']=latest
+print('actuals', {k:latest.get(k) for k in ('observation_cutoff','retrieved_at','observations')} if latest else None)
+with sources.read_policy(False):
+    h=maintenance.historical_forecast_data(DEFAULT_STATE,'2026-11','2026-11-03',27)
+receipt['advanced_history']=h
+receipt['historical_cache_inventory']=records
+print('advanced history samples',len(h['samples']),'missing',len(h['missing']), 'proof',h['archive_verification'].get('available'))
+(OUT/'diagnosis.json').write_text(json.dumps(receipt,indent=2),encoding='utf-8')

@@ -1,0 +1,432 @@
+"""Bounded read-only forecast-vintage diagnostic; never an engine backtest.
+
+Capture only the seven previously reused development months. Analyse offline.
+Historical field controls and full workbook vintages are unavailable. Published
+field forecasts can test operating-range signals, not executable engine packages.
+"""
+import argparse
+import calendar
+from datetime import date
+from io import BytesIO
+import json
+from pathlib import Path
+import re
+import sqlite3
+import statistics
+import xml.etree.ElementTree as ET
+from zipfile import ZipFile
+
+from norway import candidate_rules as rules, flow_evidence, production, sources
+from norway.experiments import maintenance_risk as prior
+from norway.experiments.vintage_completeness import parsed, saved_query
+from norway.workbooks import DEFAULT_STATE, ROOT, cell, digest
+
+OUTPUT = DEFAULT_STATE / 'analysis/field-accuracy-2026-10-23-v1'
+
+
+def fixed_samples(bundle):
+    old = json.loads((DEFAULT_STATE / 'analysis/maintenance-risk-2026-10-22-v1/results.json').read_text())
+    months = old['fixed_holdout_comparison']['fixed_months']
+    return [s for s in bundle['maintenance']['forecast_history']['samples'] if s['month'] in months]
+
+
+def publication_map(book):
+    """Only explicitly named individual-field publication columns; no hardcoded fields."""
+    sheet = book['sheets'][production.SHEET]
+    result = {}
+    for address, c in sheet.items():
+        if not re.fullmatch(r'I[B-S]2', address):
+            continue
+        sid = c['value']
+        name = cell(book, production.SHEET, address[:-1] + '23')
+        if isinstance(sid, str) and sid.endswith('_field') and name:
+            result[sid.removeprefix('sid=')] = name
+    return result
+
+
+def capture(folder, bundle):
+    import shooju
+    book = parsed('production', bundle)
+    mapping = publication_map(book)
+    sids = [r'teams\natural_gas\EUR\NO\gassco_total', *mapping]
+    routes = flow_evidence.identifiers(parsed('flows', bundle))
+    conn = sources.connection()
+    for sample in fixed_samples(bundle):
+        month, cutoff = sample['month'], sample['origin_cutoff']
+        identity = {'kind': 'published-forecasts', 'month': month, 'cutoff': cutoff, 'sids': sids}
+        def load_forecasts(month=month, cutoff=cutoff):
+            query = 'sid=(' + ','.join('"'+sid+'"' for sid in sids) + ')@asof:' + cutoff
+            records = list(conn.scroll(query, fields=['unit', 'frequency', 'lifecycle_stage',
+                'forecast_start_date', 'description'], df=month+'-01', dt=month+'-01',
+                max_points=-1, max_series=len(sids)+1, serializer=shooju.pd_series))
+            if len(records) > len(sids):
+                raise ValueError('Truncated forecast catalogue')
+            return [{'sid': r['series_id'].split('@')[0], 'fields': r.get('fields', {}),
+                     'points': {str(t): float(v) for t, v in r.get('points', {}).items()}}
+                    for r in records]
+        saved_query(folder, identity, load_forecasts)
+        # A separate experiment-local cache: never refresh accepted evidence.
+        def load_mtd(month=month, cutoff=cutoff, sample=sample):
+            with sources.read_policy(True):
+                result = flow_evidence.capture(folder/'route-cache', routes, month+'-01',
+                    sample['review_date'], cutoff)
+            if not result['available']:
+                raise RuntimeError('Historical MTD capture unavailable: '+str(result.get('reason')))
+            return result
+        saved_query(folder, {'kind': 'mtd-routes', 'month': month, 'cutoff': cutoff}, load_mtd)
+
+
+def monthly_raw(book, sheet, date_column, value_column):
+    result = {}
+    for a, c in book['sheets'][sheet].items():
+        if re.fullmatch(date_column+r'\d+', a) and isinstance(c['value'], str):
+            month = c['value'][:7]
+            try:
+                date.fromisoformat(month+'-01')
+            except ValueError:
+                continue
+            value = cell(book, sheet, value_column+a[len(date_column):])
+            if production.numeric(value):
+                result[month] = value
+    return result
+
+
+def metrics(rows):
+    if not rows:
+        return {'n': 0, 'mae': None, 'bias': None, 'rmse': None}
+    errors = [r['prediction']-r['actual'] for r in rows]
+    improvements = [abs(r['baseline']-r['actual'])-abs(e) for r, e in zip(rows, errors)]
+    return {'n': len(rows), 'mae': statistics.mean(map(abs, errors)),
+            'bias': statistics.mean(errors), 'rmse': statistics.mean(e*e for e in errors)**.5,
+            'percent_improved': 100*sum(v > 1e-8 for v in improvements)/len(rows),
+            'median_improvement': statistics.median(improvements),
+            'largest_deterioration': max(0., -min(improvements))}
+
+
+def basket(records, required_dates):
+    """Same eight destinations as Tracking, with St Fergus aliases netted by date."""
+    series, warnings = flow_evidence.daily(records)
+    groups = {}
+    for sid, points in series.items():
+        key = sid.replace('St_Fergus', 'StFergus')
+        combined = groups.setdefault(key, {})
+        for day, value in points.items():
+            if day in combined and abs(combined[day]-value) > 1e-8:
+                raise ValueError('Conflicting St Fergus aliases')
+            combined[day] = value
+    # Empty obsolete aliases must not become a ninth destination or zero fill.
+    groups = {sid: p for sid, p in groups.items() if p}
+    if len(groups) != 8 or any(day not in p for p in groups.values() for day in required_dates):
+        return None, warnings + ['Eight complete destination series required; missing is not zero']
+    return statistics.mean(sum(p[day] for p in groups.values()) for day in required_dates), warnings
+
+
+def audit(bundle):
+    internal = DEFAULT_STATE/'.state'
+    registrations = [json.loads(p.read_text()) for p in (internal/'registrations').glob('*.json')]
+    with sqlite3.connect((internal/'review.sqlite').as_uri()+'?mode=ro', uri=True) as db:
+        runs = [json.loads(p) for p, in db.execute('select payload from runs')]
+    contexts = [list(c) for c in sorted({(r['reporting_month'], r['requested_as_of'], r['registration_id']) for r in runs})]
+    by_id = {r['id']: r for r in registrations}
+    completed = [c for c in contexts if c[0] < '2026-10' and
+                 by_id[c[2]]['registered_at'][:10] <= c[1]]
+    return {'registrations': [{k: r[k] for k in ('id', 'registered_at')} for r in registrations],
+            'saved_runs': len(runs), 'contexts': contexts,
+            'genuine_completed_workbook_origins': len(completed),
+            'limitation': 'All registrations and saved review contexts are October 2026, still open. Date overrides cannot recreate earlier workbook controls. No historical full engine score is possible.',
+            'asof_expression': cell(parsed('production', bundle), 'asof', 'B2'),
+            'source_quality': 'Monthly Gassco outcomes are closed-month exit-nomination proxies, not independently settled physical field production.'}
+
+
+def archive_inventory():
+    """Bounded archive check: relevant slide text and embedded workbook schemas."""
+    result = []
+    for path in sorted((ROOT/'archive_reports').glob('*.pptx')):
+        with ZipFile(path) as archive:
+            slides, embedded = [], []
+            for name in archive.namelist():
+                if name.startswith('ppt/slides/slide') and name.endswith('.xml'):
+                    text = ' '.join(ET.fromstring(archive.read(name)).itertext())
+                    if any(word in text.lower() for word in ('norway', 'norwegian', 'gassco')):
+                        slides.append({'slide': name, 'text': text[:1500]})
+                if name.startswith('ppt/embeddings/') and name.endswith('.xlsx'):
+                    with ZipFile(BytesIO(archive.read(name))) as workbook:
+                        sheets = [node.get('name') for node in ET.fromstring(workbook.read('xl/workbook.xml')).iter()
+                                  if node.tag.endswith('}sheet')]
+                    embedded.append({'file': name, 'sheets': sheets})
+            result.append({'file': str(path.relative_to(ROOT)), 'sha256': digest(path),
+                           'matches': slides, 'embedded_workbooks': embedded})
+    return result
+
+
+def evidence(folder, kind, month):
+    matches = [json.loads(p.read_text()) for p in (folder/'evidence').glob('*.json')]
+    matches = [r for r in matches if r['identity']['kind'] == kind and r['identity']['month'] == month]
+    if len(matches) != 1:
+        raise ValueError(f'Expected one {kind} capture for {month}')
+    return matches[0]['data']
+
+
+def signal(field_forecast, history, month, direction):
+    """Existing operating/flexibility rules, isolated from engine/simulator claims."""
+    diagnostic = {'history': history, 'operating_trend_review': {
+        'recent_confirmed_months': [{'month': p['month'], 'mcm_d': p['observed_mcm_d']} for p in history[-3:]]}}
+    operating = rules.operating(diagnostic, month, rules.DEFAULTS)
+    return rules.balancing({'cached_mcm_d': field_forecast}, diagnostic, operating, rules.DEFAULTS, direction)
+
+
+def analyse(folder, bundle):
+    book = parsed('production', bundle)
+    mapping = publication_map(book)
+    outcome = monthly_raw(book, 'Gassco_raw', 'A', 'C')
+    raw = book['sheets']['NPD_raw']
+    raw_columns = {c['value']: a[:-1] for a, c in raw.items() if re.fullmatch(r'[A-Z]+5', a)}
+    fields = {name: monthly_raw(book, 'NPD_raw', 'D', col) for name, col in raw_columns.items()}
+    aggregate, field_rows, exclusions = [], [], []
+    for sample in fixed_samples(bundle):
+        month = sample['month']
+        records = evidence(folder, 'published-forecasts', month)
+        forecasts = {}
+        for record in records:
+            f = record['fields']
+            points = list(record['points'].values())
+            if (f.get('unit') != 'bcm' or f.get('frequency') != 'monthly' or len(points) != 1
+                    or f.get('lifecycle_stage') != 'forecast'
+                    or not f.get('forecast_start_date') or f['forecast_start_date'][:7] > month):
+                exclusions.append({'month': month, 'sid': record['sid'], 'reason': 'Unsupported forecast lifecycle, start, unit, frequency or point coverage'})
+                continue
+            forecasts[record['sid']] = points[0]*1000/calendar.monthrange(int(month[:4]), int(month[5:]))[1]
+        baseline = forecasts.get(r'teams\natural_gas\EUR\NO\gassco_total')
+        dates = [month+f'-{day:02}' for day in range(1, int(sample['review_date'][-2:])+1)]
+        mtd_record = evidence(folder, 'mtd-routes', month)
+        mtd, warnings = basket(mtd_record['data']['records'], dates)
+        if baseline is None or mtd is None or month not in outcome:
+            exclusions.append({'month': month, 'reason': 'Missing aggregate forecast, complete MTD proxy or outcome', 'warnings': warnings})
+            continue
+        actual = outcome[month]
+        direction = 1 if mtd > baseline else -1
+        aggregate.append({'month': month, 'cutoff': sample['origin_cutoff'], 'remaining_days': 9,
+            'baseline': baseline, 'mtd_proxy': mtd, 'actual': actual,
+            'actual_discrepancy': actual-baseline,
+            'maintenance_known_mcm': sum(sample['origin_profile_mcm_d'][-9:]),
+            'scores': {'Published forecast': baseline, 'MTD proxy continuation': mtd}})
+        for sid, name in mapping.items():
+            raw_values = fields.get(name, {})
+            if sid not in forecasts or month not in raw_values:
+                exclusions.append({'month': month, 'field': name, 'reason': 'No published forecast or matched NPD outcome'})
+                continue
+            # Conservative, fixed two-month release-lag assumption. Retrospective
+            # revisions are NOT point-in-time verified: this is diagnostic only.
+            history = [{'month': m, 'observed_mcm_d': v*1000/calendar.monthrange(int(m[:4]), int(m[5:]))[1],
+                        'available_as_of_verified': False} for m, v in sorted(raw_values.items())
+                       if 0 < rules.index(month)-rules.index(m) <= 37 and rules.index(month)-rules.index(m) >= 2]
+            prediction = forecasts[sid]
+            proposed = signal(prediction, history, month, direction)
+            change = proposed['target_mcm_d']-prediction if proposed else 0.
+            final = raw_values[month]*1000/calendar.monthrange(int(month[:4]), int(month[5:]))[1]
+            field_rows.append({'month': month, 'field': name, 'sid': sid, 'baseline': prediction, 'actual': final,
+                'prediction': prediction+change, 'change': change, 'selected': abs(change)>1e-8,
+                'half_prediction': prediction+change*.5,
+                'false_direction': change*(final-prediction) < 0,
+                'signal': proposed,
+                'maintenance_known_mcm': aggregate[-1]['maintenance_known_mcm']})
+    comparison = {method: metrics([{'prediction': r['scores'][method], 'actual': r['actual'], 'baseline': r['baseline']}
+        for r in aggregate]) for method in ('Published forecast', 'MTD proxy continuation')}
+    selected = [r for r in field_rows if r['selected']]
+    field_scores = {method: metrics([{**r, 'prediction': r[key]} for r in selected]) for method, key in
+        [('Published field forecast', 'baseline'), ('Operating signal', 'prediction'), ('Half signal', 'half_prediction')]}
+    return {'evidence_audit': audit(bundle), 'archive_inventory': archive_inventory(),
+            'aggregate_origins': aggregate, 'aggregate_comparison': comparison,
+            'field_rows': field_rows, 'field_selected_scores': field_scores,
+            'field_false_directions': sum(r['false_direction'] for r in selected), 'selected_field_count': len(selected),
+            'excluded': exclusions, 'engine_comparison': {
+                method: {'n': 0, 'reason': 'No completed historical workbook-control vintages; no safe engine replay'}
+                for method in ('Original workbook', 'Confirmed MTD continuation', 'Recommended adjustments', 'Broader adjustments')},
+            'field_diagnostic_limitations': 'Existing OPERATING_FLEXIBILITY signal only, not full candidate generation. Published field forecasts; current-vintage NPD outcomes/history with fixed two-month lag. No profile controls, historical maintenance deductions or verified joint aggregate sensitivities. Do not sum field changes into Gassco forecasts. No threshold tuning.',
+            'sample_scope': 'Seven reused maintenance development origins; no final holdout or October 2026 outcome accessed.'}
+
+
+def verify_guard(folder):
+    guard = json.loads((folder/'initial-guards.json').read_text())
+    changed = [p for p, sha in guard['files'].items() if digest(Path(p)) != sha]
+    import subprocess
+    assert not changed, changed
+    assert subprocess.check_output(['git', 'ls-files', '--stage'], cwd=ROOT, text=True) == guard['index']
+    assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip() == guard['head']
+    return len(guard['files'])
+
+
+def report(result):
+    def table(headers, rows):
+        return '\n'.join(['| '+' | '.join(headers)+' |', '| '+' | '.join(['---']*len(headers))+' |'] +
+                         ['| '+' | '.join(str(v) for v in row)+' |' for row in rows])
+    def n(value):
+        return f'{value:.3f}' if value is not None else 'Unavailable'
+    def scores(rows):
+        return table(['Method', 'N', 'MAE', 'Bias', 'RMSE', 'Improved %', 'Median improvement', 'Largest deterioration'],
+            [[method, s['n'], *[n(s.get(key)) for key in ('mae', 'bias', 'rmse', 'percent_improved',
+              'median_improvement', 'largest_deterioration')]] for method, s in rows.items()])
+    aggregate = result['aggregate_origins']
+    selected = [r for r in result['field_rows'] if r['selected']]
+    by_origin = []
+    for month in sorted({r['month'] for r in selected}):
+        rows = [r for r in selected if r['month'] == month]
+        by_origin.append([month, len(rows), *[n(metrics([{**r, 'prediction': r[key]} for r in rows])['mae'])
+            for key in ('baseline', 'prediction', 'half_prediction')], sum(r['false_direction'] for r in rows)])
+    by_field = []
+    for field in sorted({r['field'] for r in result['field_rows']}):
+        rows = [r for r in selected if r['field'] == field]
+        by_field.append([field.title(), len(rows), *[n(metrics([{**r, 'prediction': r[key]} for r in rows])['mae'])
+            for key in ('baseline', 'prediction', 'half_prediction')], sum(r['false_direction'] for r in rows)])
+    examples = sorted(selected, key=lambda r: abs(r['baseline']-r['actual'])-abs(r['prediction']-r['actual']))
+    examples = examples[:3] + examples[-3:]
+    threshold = statistics.median(r['maintenance_known_mcm']/9 for r in aggregate)
+    regimes = {}
+    for label, high in [('Lower maintenance', False), ('Higher maintenance', True)]:
+        rows = [r for r in selected if (r['maintenance_known_mcm']/9 >= threshold) == high]
+        for method, key in [('Published field forecast', 'baseline'), ('Operating signal', 'prediction'), ('Half signal', 'half_prediction')]:
+            regimes[label+' / '+method] = metrics([{**r, 'prediction': r[key]} for r in rows])
+    lines = ['# Production observation quality and field-adjustment accuracy', '',
+        '**Decision: E — historical validation is insufficient for the full engine.** Retain candidate rules and sizing. '
+        'Do not expand the engine on the strength of discrepancy coverage. A bounded diagnostic gives no support for replacing '
+        'the published aggregate forecast with MTD continuation. Reduced field-signal sizing is promising only as a prospective test.', '',
+        '## Production quality', '',
+        'The latest frozen value is **Unverified**, not demonstrably incomplete or explicitly preliminary. '
+        '`Tracking!B36/C36` labels 22 October and contains 300.7 mcm/d; the eight destination values reconcile. '
+        'Source metadata label the series actual/intraday, without a settled-day flag or verified gas-day-to-label mapping. '
+        'The 09:03 UTC registration is an ingestion timestamp. The previous saved investigation traced these to exit nominations; '
+        'no date-shift defect was established. Its later-reading diagnostic is not reused as forecast input. '
+        '[Gassco publication principles](https://umm.gassco.no/resources/Principles%20for%20publication%20on%20umm.pdf) '
+        'distinguish current-gas-day nominations from final historical daily nominations.', '',
+        'Central policy in `norway/observation_quality.py`: invalid/non-finite/negative values are Missing; '
+        'explicit estimate/preliminary/provisional/incomplete source status is Provisional; a verified reporting period '
+        'that has not ended at the source cutoff is Provisional. Confirmed requires explicit complete/final source status, '
+        'a verified reporting convention and a timezone-aware period end at or before its source cutoff. '
+        'All other valid values are Unverified. An elapsed date or actual lifecycle label never proves completeness. '
+        'Confirmed refers to the stated source measure, not independently measured field production.', '',
+        'The Production page displays a caption next to the current position; misleading confirmed-volume help text now says reported volume. '
+        'Labels are derived at display time, including for old saved runs. No saved run is rewritten. '
+        'Forecast 326.379, MTD 330.129, discrepancies, source/date selections and all scenario calculations are unchanged. '
+        'The existing ten-date alternative remains in the earlier actuals-maintenance-vintages analysis and is not the default. '
+        'Current Tracking rows lack point-specific quality evidence and remain Unverified; no synthetic finality feed was added.', '',
+        '## Evidence audit', '',
+        f"There are {len(result['evidence_audit']['registrations'])} registered snapshots and {result['evidence_audit']['saved_runs']} saved runs, "
+        f"all October 2026. **{result['evidence_audit']['genuine_completed_workbook_origins']} completed historical workbook review origins** can be scored. "
+        'Earlier date overrides reuse later controls and are not historical forecasts. The workbook asof sheet explicitly '
+        'references the aggregate publication vintage 18 August 2026, but contains no historical field-control snapshots. '
+        'The two production workbooks have the same worksheet schema and do not provide a sequence of dated historical control vintages.', '',
+        f"A read-only bounded audit of {len(result['archive_inventory'])} dated report decks found narrative/chart material. "
+        'The September 2026 deck contains embedded spread-model workbooks and a chart sheet, not Norwegian production control workbooks. '
+        'They cannot reproduce the field engine or supply independent final field actuals. Archive metadata and source hashes are in results.json.', '',
+        'Fourteen bounded captures cover exactly the seven previously reused maintenance development months: seven published '
+        'aggregate/individual-field forecast queries at the original UTC origin cutoffs and seven MTD route queries. '
+        'All use read-only Shooju APIs, saved in this experiment only. Six months have complete common aggregate coverage; '
+        'September 2025 lacks all eight complete destination series and is excluded rather than zero-filled. '
+        'Unit/frequency, forecast lifecycle and forecast-start metadata are validated. Workbook publication-column names and formulas '
+        'establish the current mapping to the published field series; historical scope stability remains an assumption.', '',
+        'Aggregate outcomes are the registered workbook Gassco_raw closed-month nomination rates, matching the workbook exit-basket proxy. '
+        'They are not independently settled physical NCS production. NPD_raw supplies monthly marketed field gas volumes; '
+        'they cannot simply be summed into the Gassco exit basket. Field history/outcomes are current-vintage, not verified historical publications. '
+        'A fixed two-month release-lag assumption excludes the latest two field months from predictors. Retrospective revisions may remain. '
+        'No designated final holdout or October 2026 final outcome was used.', '',
+        '## Forecast comparisons', '',
+        table(['Requested engine comparison', 'Eligible completed origins', 'Result'], [
+            [method, 0, 'Unavailable: historical workbook controls absent' if method != 'Confirmed MTD continuation' else
+             'Unavailable: no confirmed historical physical-production MTD feed'] for method in result['engine_comparison']]), '',
+        'The following is a separate published-forecast versus nomination-proxy diagnostic, not the requested full workbook/candidate backtest. '
+        'Both methods use the same six eligible origins. All have nine remaining dates, so there is only one horizon bucket. '
+        'Errors are prediction minus outcome; positive bias means overforecast. Rates and error metrics are mcm/d.', '',
+        scores(result['aggregate_comparison']), '',
+        table(['Month', 'Published forecast', 'MTD proxy', 'Closed-month outcome', 'Final discrepancy', 'Forecast error', 'MTD error', 'MTD AE improvement'],
+            [[r['month'], *[n(r[key]) for key in ('baseline', 'mtd_proxy', 'actual', 'actual_discrepancy')],
+              n(r['baseline']-r['actual']), n(r['mtd_proxy']-r['actual']),
+              n(abs(r['baseline']-r['actual'])-abs(r['mtd_proxy']-r['actual']))] for r in aggregate]), '',
+        'MTD improves only October 2025; it deteriorates most in September 2024. Continuing the present discrepancy '
+        'mechanically does not reliably predict the remaining operating period in this sample.', '',
+        '## Field-signal and sizing diagnostic', '',
+        f"{len(result['field_rows'])} matched field/month forecast-outcome pairs cover {len(by_field)} fields. "
+        f"The unchanged operating/flexibility functions propose nonzero changes in {len(selected)} pairs, "
+        f"with {result['field_false_directions']} wrong-direction changes. Fields were discovered from individual-field publication columns, "
+        'not hardcoded by name. Selection uses only historical predictor values and the origin MTD-minus-published-forecast sign. '
+        'No outcome selects fields, sizes, thresholds or methods. A pre-specified half-sized change tests sizing on identical selections.', '',
+        '**This is not full candidate-engine replay.** Historical profile constants, field maintenance deductions, limits, '
+        'manual inputs and verified joint aggregate sensitivities are absent. Only existing operating-range/flexibility functions '
+        'can be evaluated. Recommended, balanced and broad packages cannot be reconstructed safely. '
+        'No fictitious aggregate package forecast is made. The current additional investigation universe exceeds the published-field subset; '
+        'its incremental forecasting value is unestablished.', '',
+        'Scores below use the same selected 29 pairs, including the unchanged published-field baseline for those pairs:', '',
+        scores(result['field_selected_scores']), '',
+        table(['Origin', 'Selected pairs', 'Baseline MAE', 'Full signal MAE', 'Half signal MAE', 'Wrong direction'], by_origin), '',
+        table(['Field', 'Selected pairs', 'Baseline MAE', 'Full signal MAE', 'Half signal MAE', 'Wrong direction'], by_field), '',
+        table(['Example', 'Field', 'Forecast', 'Actual', 'Suggested change', 'Full-signal AE improvement'],
+            [[r['month'], r['field'].title(), n(r['baseline']), n(r['actual']), n(r['change']),
+              n(abs(r['baseline']-r['actual'])-abs(r['prediction']-r['actual']))] for r in examples]), '',
+        'Many small field changes help, but large wrong-direction Troll reductions dominate the tail. '
+        'Skarv also has a wrong-direction reduction in October 2025. These illustrate why hit rate and discrepancy coverage '
+        'cannot replace MAE/tail-error assessment. A half step reduces the damage but does not resolve wrong direction. '
+        'The field table includes Aasta Hansteen and Kvitebjørn through the same discovery path. '
+        'No causal ranking of full candidate rules is possible: profile and maintenance-comparison rules were not replayed.', '',
+        '## Maintenance interaction', '',
+        f"A descriptive median split on origin-known remaining maintenance rate ({threshold:.3f} mcm/d capacity) gives:", '',
+        scores(regimes), '',
+        'These are small, overlapping field samples, not independent regime validation. No maintenance history was requeried or '
+        'recalibrated. The raw field-signal diagnostic lacks historical field deductions; some apparent corrections may compensate '
+        'for maintenance already embedded in a forecast. That prevents attributing its performance to the operational engine. '
+        'The +98.80 mcm signed-revision reference, 9.64 mcm new-unplanned allowance and 50% fallback remain unchanged.', '',
+        '## Decision and next action', '',
+        'Retain operational forecasts, scenarios, candidate selection and sizing. Do not expand the candidate engine or adopt half sizing '
+        'from this development diagnostic. Aggregate MTD continuation loses here; operating direction is sometimes informative, '
+        'but the full-sized signal has worse MAE and substantially worse RMSE. Half sizing merits a fixed prospective comparison, '
+        'not an operational change. Nothing here proves that the existing engine improves monthly forecast accuracy.', '',
+        '**Single next step:** make each normal review an immutable validation capture containing the actual workbook registration, '
+        'origin UTC cutoff, daily values and quality evidence, unedited field controls, maintenance deductions, current rule version, '
+        'mechanically generated recommended/broad packages, their safely simulated totals and a fixed half-sized variant. '
+        'Attach the subsequently settled aggregate and field outcomes on matching scopes, without rewriting the original capture. '
+        'Use these completed origin/month pairs to decide whether to retain or simplify the engine. Existing saved runs already '
+        'store much of this; add missing point-publication/finality and outcome linkage rather than another candidate layer.', '',
+        '## Reproduction and checks', '',
+        'Run from the repository with the mandated interpreter:', '',
+        '```powershell',
+        "& '..\\.envs\\env1.0\\python.exe' -m norway.experiments.field_accuracy --analyse",
+        '```', '',
+        'This is offline and asserts identical numerical results. `--capture` explicitly performs the bounded read-only queries '
+        'and reuses saved experiment evidence. No original workbook, snapshot, saved review, old analysis, scenario, '
+        'maintenance/candidate/simulator code or Git staging is changed. Source-integrity checks cover '+str(result['protected_files_verified'])+' protected files. '
+        'Query identities, cutoffs, retrieval times, hashes, field details and exclusions are in results.json. '
+        'Tests and UI verification are recorded in verification.json and tests.log. No commit or push.', '']
+    return '\n'.join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--capture', action='store_true')
+    parser.add_argument('--analyse', action='store_true')
+    args = parser.parse_args()
+    verify_guard(OUTPUT)
+    bundle = prior.frozen()
+    if args.capture:
+        capture(OUTPUT, bundle)
+    if args.analyse:
+        with sources.read_policy(False):
+            result = analyse(OUTPUT, bundle)
+        result['protected_files_verified'] = verify_guard(OUTPUT)
+        result['evidence_hashes'] = {str(p.relative_to(OUTPUT)): digest(p) for p in (OUTPUT/'evidence').glob('*.json')}
+        path = OUTPUT/'results.json'
+        if path.exists():
+            assert json.loads(path.read_text()) == result
+            print('Offline results reproduce exactly')
+        else:
+            path.write_text(json.dumps(result, indent=2, allow_nan=False))
+        report_path = OUTPUT/'REPORT.md'
+        rendered = report(result)
+        if report_path.exists():
+            assert report_path.read_text(encoding='utf-8') == rendered
+        else:
+            report_path.write_text(rendered, encoding='utf-8')
+        print(json.dumps({'aggregate': result['aggregate_comparison'], 'field': result['field_selected_scores'],
+                          'selected_fields': result['selected_field_count'], 'protected_files': result['protected_files_verified']}, indent=2))
+    verify_guard(OUTPUT)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,10 @@
+from pathlib import Path
+from openpyxl import load_workbook
+for filename, targets in [('UK Gas balances MASTER NEW.xlsx', {'Balance': (150,170,1,47),'Storage excl. Rough':(110,140,1,20)}), ('SO - Belgian Balance MB_COPY.xlsx', {'Balance':(155,177,1,38),'Supply sorted & forecasts':(166,175,1,20)}), ('Basis report master file MB_COPY.xlsx', {'NBP backtesting':(8,14,1,10),'ZTP backtesting':(8,14,1,10),'NBP_abs_error':(1,12,1,10)})]:
+    wb=load_workbook(Path('excel_files')/filename,read_only=True,data_only=False)
+    print(filename)
+    for sheet, (r1,r2,c1,c2) in targets.items():
+        ws=wb[sheet]
+        for row in ws.iter_rows(min_row=r1,max_row=r2,min_col=c1,max_col=c2):
+            print(sheet, ' | '.join(f'{c.coordinate}:{str(c.value)[:160]}' for c in row if c.value is not None))
+    wb.close()

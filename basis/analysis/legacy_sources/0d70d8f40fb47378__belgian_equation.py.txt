@@ -1,0 +1,21 @@
+import openpyxl
+p='excel_files/SO - Belgian Balance MB_COPY.xlsx'
+f=openpyxl.load_workbook(p,read_only=True,data_only=False)
+v=openpyxl.load_workbook(p,read_only=True,data_only=True)
+for name in ['Balance','SJ_Upload','Storage']:
+    rows=list(f[name].values); cached=list(v[name].values)
+    print('SHEET',name)
+    if name=='SJ_Upload':
+        for col in ['D','E','F','G','I','J','K','L','M','N','O','P','Q','R','AL','AN']:
+            j=openpyxl.utils.column_index_from_string(col)-1
+            print(col,[(i+1,rows[i][j]) for i in [3,10,14,19] if i<len(rows)])
+    elif name=='Balance':
+        for i in [23,24,25,26,27]: print('HEAD',i+1,[(openpyxl.utils.get_column_letter(j+1),x) for j,x in enumerate(rows[i]) if x is not None])
+        for i,row in enumerate(cached):
+            if len(row)>2 and str(row[1]).startswith('2027-01-01'):
+                print('ROW',i+1,[(openpyxl.utils.get_column_letter(j+1),x,getattr(rows[i][j],'text',rows[i][j])) for j,x in enumerate(row[:46]) if x is not None])
+    else:
+        print('HEAD',[[(openpyxl.utils.get_column_letter(j+1),getattr(x,'text',x)) for j,x in enumerate(row[:16]) if x is not None] for row in rows[:8]])
+        for i,row in enumerate(cached):
+            if any(str(x).startswith('2027-01-01') for x in row[:3]):
+                print('ROW',i+1,[(openpyxl.utils.get_column_letter(j+1),x,getattr(rows[i][j],'text',rows[i][j])) for j,x in enumerate(row[:16]) if x is not None])

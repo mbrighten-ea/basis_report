@@ -1,0 +1,22 @@
+import json,sys
+from pathlib import Path
+from unittest.mock import patch
+ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
+from norway import review,site_impacts,sources,flows
+from norway.workbooks import DEFAULT_STATE,opened
+OUT=ROOT/'outputs/norway_november_outlook/20261102-01'
+reference=json.loads((ROOT/'outputs/norway_review/norway-2026-11_2026-11-02_13-36.json').read_text(encoding='utf-8'))
+with patch('norway.sources.connection',side_effect=AssertionError('No live reads')) as network,sources.read_policy(False):
+    bundle=review.analyse(DEFAULT_STATE,'2026-11','2026-11-02',reference['registration_id'])
+    with opened(DEFAULT_STATE,bundle['registration_id']) as (_,books): benchmark=flows.benchmark(books['flows'])
+    events=(bundle['maintenance']['events'].get('data') or {}).get('events',[])
+    raw=site_impacts.capture(DEFAULT_STATE,'2026-11','2026-11-02T23:59:59',events)
+    network.assert_not_called()
+label=sys.argv[1]
+(OUT/(label+'-bundle.json')).write_text(json.dumps(bundle,ensure_ascii=False),encoding='utf-8')
+(OUT/(label+'-flows.json')).write_text(json.dumps(benchmark,ensure_ascii=False,indent=2),encoding='utf-8')
+print('DIAGNOSTICS',json.dumps(bundle['production']['diagnostics']))
+print('RECOMMENDATION',json.dumps({k:v for k,v in bundle['production']['recommended_package'].items() if k in ('target_mcm_d','recommended_total_mcm_d','remaining_mcm_d','selected_forecasts')}))
+print('EVENTS',json.dumps([{k:e.get(k) for k in ('event_id','asset','start','end_inclusive','classification','source_table','table')} for e in events]))
+print('CAPACITY',json.dumps([{k:v for k,v in r.items() if k!='points'}|{'points':len(r.get('points',{}))} for r in (raw.get('data') or {}).get('records',[])]))
+print('BENCHMARK',len(benchmark),sum(r['verified'] for r in benchmark))

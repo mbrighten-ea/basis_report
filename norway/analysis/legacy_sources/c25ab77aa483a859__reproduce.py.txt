@@ -1,0 +1,33 @@
+"""Reproduce this handoff's current-input calculation without network or Excel writes."""
+import argparse
+import csv
+import json
+from pathlib import Path
+import sys
+if not (Path.cwd()/'norway/review.py').is_file(): raise ValueError('Run from the gas-reporting repository root')
+sys.path.insert(0,str(Path.cwd()))
+from norway import review,flows,sources
+from norway.workbooks import DEFAULT_STATE,ROOT,opened
+from norway.experiments.workbench import all_fields
+
+parser=argparse.ArgumentParser()
+parser.add_argument('--identity',type=Path,default=Path(__file__).with_name('identity.json'))
+parser.add_argument('--output',type=Path,required=True)
+args=parser.parse_args()
+identity=json.loads(args.identity.read_text(encoding='utf-8'))
+output=args.output.resolve()
+if not output.is_relative_to(ROOT/'outputs'): raise ValueError('Output must be within repository outputs')
+output.mkdir(parents=True,exist_ok=False)
+with sources.read_policy(False):
+    bundle=review.analyse(DEFAULT_STATE,identity['reporting_month'],identity['as_of'],identity['registration_id'])
+    with opened(DEFAULT_STATE,bundle['registration_id']) as (_,books): benchmark=flows.benchmark(books['flows'])
+recommendation=bundle['production']['recommended_package']
+for name,value in [('mtd-reconciliation.json',bundle['production']['mtd_reconciliation']),
+        ('recommended-changes.json',recommendation),('flows-benchmark.json',benchmark)]:
+    (output/name).write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding='utf-8')
+rows=all_fields(bundle,recommendation)
+with (output/'all-fields.csv').open('w',newline='',encoding='utf-8-sig') as stream:
+    writer=csv.DictWriter(stream,fieldnames=list(rows[0])); writer.writeheader();writer.writerows(rows)
+print(json.dumps({'output':str(output),'target':recommendation['target_mcm_d'],
+    'recommended':recommendation['recommended_total_mcm_d'],'remaining':recommendation['remaining_mcm_d'],
+    'flows_passed':sum(r['verified'] for r in benchmark),'flows_cases':len(benchmark)}))

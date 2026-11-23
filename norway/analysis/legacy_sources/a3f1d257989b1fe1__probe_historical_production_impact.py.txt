@@ -1,0 +1,14 @@
+"""Explicit read-only archived flow feasibility study; never a production-loss fit."""
+import json
+from norway import history, maintenance
+from norway.workbooks import DEFAULT_STATE, ROOT
+
+with history.database(DEFAULT_STATE) as db:
+    row = db.execute("SELECT payload FROM runs WHERE json_extract(payload,'$.maintenance.historical_additions.summary_supported')=1 ORDER BY rowid DESC LIMIT 1").fetchone()
+bundle = json.loads(row[0])
+coverage = json.loads((ROOT / '.agent/production-loss-investigation.json').read_text(encoding='utf-8'))['tracking_coverage']
+report = maintenance.production_impact_assessment(DEFAULT_STATE, bundle['maintenance'], coverage,
+    bundle['reporting_month'], bundle['requested_as_of'], live=True)
+(ROOT / '.agent/current-production-impact-study.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+print([(r['year'], r['available'], r['point_count'], (r.get('source_fields') or {}).get('unit'), r['reason']) for r in report['partial_route_flow_probes']])
+print('Calibrated production conversion:', report['calibration_supported'])

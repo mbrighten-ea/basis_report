@@ -1,0 +1,50 @@
+"""Read nominated live actuals and compare against the unchanged frozen forecast."""
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+OUT = Path(__file__).parent
+ROOT = OUT.parents[2]
+sys.path.insert(0, str(ROOT))
+from norway import maintenance, production_actuals as actuals, sources
+from norway.workbooks import DEFAULT_STATE
+
+bundle = json.loads((ROOT / 'outputs/norway_screen_review/20261102-01/final-bundle.json').read_text())
+original = json.loads((OUT / 'revision-captures.json').read_text())[-1]
+old = actuals.normalize(original['response'], actuals.NATIONAL_SOURCE, '2026-11',
+    '2026-11-03T11:03:21.196751+00:00')
+new = actuals.latest(OUT / 'demonstration-state', actuals.NATIONAL_SOURCE, '2026-11')
+if new is None:
+    result = actuals.refresh(OUT / 'demonstration-state', actuals.NATIONAL_SOURCE, '2026-11', force=True)
+    if result['status'] != 'updated':
+        raise RuntimeError(result['message'])
+    new = result['snapshot']
+cases = []
+for label, snapshot in [('Recorded original real provider vintage', old), ('Fresh real provider observation', new)]:
+    remaining = 30 - int(snapshot['observation_cutoff'][-2:])
+    if snapshot is old:
+        # Preserve the original review's maintenance vintage as well as actuals.
+        evidence = bundle['maintenance']['forecast_history']
+    else:
+        with sources.read_policy(False), patch('norway.sources.connection', side_effect=AssertionError('Offline maintenance only')):
+            evidence = maintenance.historical_forecast_data(DEFAULT_STATE, '2026-11',
+                snapshot['observation_cutoff'], remaining)
+    revised = actuals.attach(bundle, snapshot, maintenance_history=evidence)
+    assert revised['sources'] == bundle['sources']
+    assert revised['maintenance']['workbook_calendar'] == bundle['maintenance']['workbook_calendar']
+    d = revised['production']['diagnostics']
+    outlook = revised['production']['conditional_forecast']
+    cases.append(dict(case=label, real_observations=True,
+        production_sha256=bundle['sources']['production']['sha256'],
+        calendar_sha256=actuals.identity(bundle['maintenance']['workbook_calendar']),
+        actuals_through=snapshot['observation_cutoff'], retrieved_at=snapshot['retrieved_at'],
+        snapshot_id=snapshot['snapshot_id'], observations=snapshot['observations'],
+        forecast_mcm_d=d['forecast_mcm_d'], mtd_mcm_d=d['actual_mtd_mcm_d'],
+        conditional_mcm_d=outlook['expected_month_end_mcm_d'],
+        target_mcm_d=outlook['difference_from_workbook_mcm_d'], applied_mcm_d=0.,
+        residual_mcm_d=outlook['difference_from_workbook_mcm_d'],
+        maintenance_risk_supported=revised['maintenance']['selected_forecast']['new_unplanned']['supported']))
+(OUT / 'demonstration.json').write_text(json.dumps(cases, indent=2), encoding='utf-8')
+print(json.dumps(cases, indent=2))

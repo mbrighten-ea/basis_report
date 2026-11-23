@@ -1,0 +1,107 @@
+"""Explicit synthetic capacity comparisons, never claims about real deliverability."""
+import copy
+import unittest
+from unittest.mock import patch
+
+from norway import candidates, production, profiles
+from norway.tests.test_candidates import fixture, run
+from norway.tests.test_candidate_feasibility import shared
+
+
+def discover(f, residual):
+    return candidates.generate(f[0],100,f[2],f[1],f[3],{'difference_from_workbook_mcm_d':residual})
+
+
+class CoverageTests(unittest.TestCase):
+    def test_full_discovery_three_packages_and_explicit_shortfall(self):
+        f=fixture(values=(6.,8.5,8.5,8.5))
+        with patch('norway.sources.connection',side_effect=AssertionError('No API')):
+            result=discover(f,20.)
+        summary=result[0]['candidate_coverage']
+        self.assertEqual(summary['fields_screened'],4)
+        self.assertEqual(summary['eligible_controls'],4)
+        self.assertEqual(summary['candidates_identified'],4)
+        self.assertEqual(summary['combinations_generated'],3)
+        singles=[s for s in result[1:] if s['priority']<3]
+        self.assertEqual(singles[0]['rule_id'],'PROFILE_EXTREMUM')
+        self.assertTrue(all(s['rule_id']=='OPERATING_FLEXIBILITY' for s in singles[1:]))
+        packages={s['package_type']:s for s in result if s.get('package_type')}
+        effects=[packages[k]['gassco_change_mcm_d'] for k in ('Evidence-led','Balanced','Broad-coverage')]
+        self.assertLess(effects[0],effects[1]); self.assertLess(effects[1],effects[2])
+        self.assertAlmostEqual(summary['capacity_shortfall_mcm_d'],20.-effects[2])
+        self.assertGreater(summary['capacity_shortfall_mcm_d'],0.)
+        self.assertAlmostEqual(summary['supported_coverage_mcm_d'],4.)
+        self.assertGreater(summary['conditional_increment_mcm_d'],0.)
+        for s in packages.values():
+            exact=candidates.simulate(f[0],100,s['changes'],f[1],[])
+            self.assertAlmostEqual(s['gassco_change_mcm_d'],exact['gassco_change_mcm_d'])
+            self.assertFalse(s['applied']); self.assertFalse(s['published'])
+            self.assertIsNone(s['evidence']['residual_target'])
+
+    def test_endpoint_capacity_is_not_a_residual_target_and_no_fake_coverage(self):
+        f=fixture(values=(6.,))
+        one=discover(f,1.)
+        two=discover(f,30.)
+        self.assertEqual(one[0]['candidate_coverage']['including_conditional_coverage_mcm_d'],
+                         two[0]['candidate_coverage']['including_conditional_coverage_mcm_d'])
+        self.assertAlmostEqual(one[0]['candidate_coverage']['including_conditional_coverage_mcm_d'],4.)
+        f=fixture(observations=False)
+        f[0]['sheets'][production.SHEET]['J100']['fill']={}
+        f[1][:]=production.registry(f[0],100)
+        empty=discover(f,10.)[0]['candidate_coverage']
+        self.assertEqual(empty['including_conditional_coverage_mcm_d'],0.)
+        self.assertEqual(empty['capacity_shortfall_mcm_d'],10.)
+
+    def test_iqr_alternative_when_recent_median_is_on_other_side(self):
+        f=fixture(values=(9.1,))
+        # No profile flag; recent median 9.0, upper quartile 9.3. The
+        # observed interquartile range, not a historical maximum, supports it.
+        s=run(f,3.)[0]
+        self.assertEqual(s['rule_id'],'OPERATING_FLEXIBILITY')
+        self.assertEqual(s['adjustment_outcome'],'Conditional candidate')
+        self.assertIn('interquartile range',s['field_evaluations'][0]['reason_for_review'])
+        self.assertGreater(s['gassco_change_mcm_d'],0.)
+        self.assertLess(s['gassco_change_mcm_d'],.2)
+        f=fixture(values=(8.9,))
+        self.assertLess(run(f,-3.)[0]['gassco_change_mcm_d'],0.)
+
+    def test_joint_binding_restriction_and_nonlinear_aggregate(self):
+        f=shared(fixture(values=(6.,6.)),5.)
+        for s in discover(f,20.)[1:]:
+            if s.get('package_type'):
+                self.assertLessEqual(sum(e['field_change_mcm_d'] for e in s['field_evaluations']),5.+1e-8)
+        f=fixture(values=(6.,6.))
+        f[0]['sheets'][production.SHEET]['HN100']['formula']='=MIN(HG100,17)'
+        broad=next(s for s in discover(f,20.) if s.get('package_type')=='Broad-coverage')
+        self.assertAlmostEqual(broad['gassco_change_mcm_d'],5.)
+        self.assertAlmostEqual(broad['evidence']['interaction_mcm_d'],-3.)
+
+    def test_known_field_actuals_reduce_full_range_to_remaining_day_headroom(self):
+        f=fixture(day=27)
+        f[1][0]['verified_operating_limits']={'maximum_mcm_d':10.,'evidence':'Synthetic daily operating limit'}
+        f[1][0]['current_month_actuals']={'independent_source':'Synthetic meter','unit':'mcm/d',
+            'available_at':'2026-10-27','daily_mcm_d':{f'2026-10-{d:02}':6. for d in range(1,28)}}
+        result=discover(f,20.)
+        s=result[1]
+        self.assertAlmostEqual(s['gassco_change_mcm_d'],4.*4/31)
+        self.assertAlmostEqual(s['field_evaluations'][0]['field_remaining_days_rate_mcm_d'],10.)
+        broad=next(s for s in result if s.get('package_type')=='Broad-coverage')
+        self.assertAlmostEqual(broad['gassco_change_mcm_d'],4.*4/31)
+        f[1][0]['verified_operating_limits']['maximum_mcm_d']=None
+        self.assertTrue(discover(f,20.)[1]['scenario_available'])
+
+    def test_dates_directions_constraints_and_no_change(self):
+        for month in ('2026-01','2026-07','2026-10','2026-12'):
+            for day in (2,15,27):
+                for residual,values in ((20.,(6.,8.5)),(-20.,(14.,9.5))):
+                    with self.subTest(month=month,day=day,residual=residual):
+                        f=fixture(month,day,values)
+                        a=discover(f,residual)
+                        self.assertEqual(a,discover(f,residual))
+                        self.assertTrue(all(s['gassco_change_mcm_d']*residual>0 for s in a if s.get('changes')))
+                        self.assertTrue(all(e['field_remaining_days_rate_mcm_d'] is None for s in a if s.get('changes') for e in s['field_evaluations']))
+        self.assertEqual(discover(fixture(),0.)[0]['candidate_coverage']['candidates_identified'],0)
+
+
+if __name__=='__main__':
+    unittest.main()

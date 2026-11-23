@@ -1,0 +1,207 @@
+"""Small, evidence-anchored scenario set; arithmetic is not operational approval."""
+
+import statistics
+
+from . import maintenance, production, profiles
+from .formulas import evaluate, tree, Unverified
+from .workbooks import cell
+
+
+def simulate(book, row, changes, fields=None, deductions=None):
+    fields = fields if fields is not None else production.registry(book, row)
+    deductions = deductions if deductions is not None else []
+    baseline = production.aggregate_check(book, row)
+    if not baseline['verified']:
+        raise Unverified('Production baseline aggregate path does not reconcile')
+    overrides, inputs, predicted = {}, [], {}
+    for change in changes:
+        reference, value = change['cell'], change['after']
+        if reference in {x['cell'] for x in inputs} or not production.numeric(value):
+            raise ValueError('Duplicate or invalid scenario driver')
+        field = next((f for f in fields if f['cell'] == reference), None)
+        deduction = next((f for f in deductions if f['deduction_cell'] == reference), None)
+        if field and 'sensitivity_mcm_d_per_unit' in field:
+            one = production.simulate(book, row, field['column'], value, fields)
+            address = f'{field["column"]}{row}'
+            if address in overrides:
+                raise ValueError('Overlapping field and maintenance changes')
+            overrides[address] = one['field_mcm_d']
+            inputs.extend(one['changes'])
+        elif deduction and deduction['verified'] and deduction['manual_driver_supported']:
+            address = reference.rsplit('!', 1)[1]
+            old = deduction['deduction_formula']
+            before, suffix = maintenance.manual_component(old)
+            formula = old[:suffix.start()] + f'{value:+.15g}'
+            effective, _ = maintenance.model_value(book, address, row, formula)
+            if effective < 0:
+                raise ValueError('Negative maintenance deduction')
+            net_address = deduction['net_cell'].rsplit('!', 1)[1]
+            if net_address in overrides:
+                raise ValueError('Overlapping field and maintenance changes')
+            overrides[net_address] = evaluate(tree(deduction['net_formula']),
+                lambda sn, a: effective if sn == production.SHEET and a == address else cell(book, sn, a), production.SHEET)
+            predicted[reference] = effective
+            inputs.append({'cell': reference, 'before': before, 'after': value,
+                           'before_formula': old, 'after_formula': formula})
+        else:
+            raise Unverified('Unsupported production driver; investigate before quantification')
+    after = production.downstream(book, row, overrides)
+    predicted.update({f'{production.SHEET}!{a}': v for a, v in {**after, **overrides}.items()})
+    return {'kind': 'production', 'changes': inputs, 'predicted_cells': predicted,
+        'gassco_mcm_d': after[f'HN{row}'], 'gassco_change_mcm_d': after[f'HN{row}'] - baseline['recalculated'][f'HN{row}'],
+        'verification': 'conditional current-month driver, field and downstream arithmetic verified; source/calibration caches frozen',
+        'operational_feasibility': 'requires analyst investigation; no independently confirmed remaining-month deliverability',
+        'status': 'proposed', 'applied': False, 'published': False}
+
+
+def balancing_assumptions(fields, diagnostics, evidence, outlook, primary):
+    """Conservative historical-range hypotheses, sized without targeting exact balance."""
+    difference = outlook.get('difference_from_workbook_mcm_d') if outlook else None
+    if not production.numeric(difference):
+        return []
+    # Reserve one conservative profile correction per field before investigating balance.
+    corrections = {}
+    for _, changes, _, priority in primary:
+        if priority != 1:
+            continue
+        field = next(f for f in fields if f['cell'] == changes[0]['cell'])
+        delta = (changes[0]['after'] - field['manual_component_mcm_d']) * field['sensitivity_mcm_d_per_unit']
+        corrections[field['column']] = min(corrections.get(field['column'], delta), delta, key=abs)
+    residual = difference - sum(corrections.values())
+    result = []
+    for field in fields:
+        if field['column'] in corrections or not field.get('affects_gassco') or not field.get('sensitivity_mcm_d_per_unit'):
+            continue
+        diagnostic = field.get('profile_diagnostics', {})
+        recent = diagnostic.get('operating_trend_review', {}).get('recent_confirmed_months', [])
+        operations = field.get('operational_evidence') or maintenance.field_events(evidence, field['field'], diagnostics['data_as_of'])
+        if len(recent) < 3 or operations.get('matching_events') or not operations.get('event_read_available') or operations.get('coverage_warnings'):
+            continue
+        values = [r['mcm_d'] for r in recent]
+        current = field['cached_mcm_d']
+        anchor = statistics.median(values)
+        # Row 12 is a model scale, not independently verified technical capacity.
+        scale = field.get('constraints_rows_6_to_12', {}).get('Max m3/d', {}).get('cached_value')
+        if production.numeric(scale) and scale > current:
+            anchor = min(anchor, scale)
+        target = (current + anchor) / 2
+        change = target - current
+        if change * residual <= 0 or round(change, 2) == 0 or not min(values + [current]) <= target <= max(values + [current]):
+            continue
+        if abs(residual - change) >= abs(residual):
+            continue
+        result.append((field['field'] + ' balancing assumption',
+            [{'cell': field['cell'], 'after': field['manual_component_mcm_d'] + change / field['sensitivity_mcm_d_per_unit']}],
+            {'anchor': 'Historical operating range supports a conservative balancing assumption; no new operating catalyst is claimed',
+             'kind': 'analyst balancing assumption', 'historical_months': recent,
+             'sizing': 'Halfway from the current forecast to the recent three-observation median, conservatively bounded by model scale where applicable; analyst convention, not a statistical estimate',
+             'model_scale_mcm_d': scale, 'independently_verified_capacity_mcm_d': None,
+             'constraint_status': 'No matching announced event in the saved catalogue. Shared-facility headroom, current deliverability and future-period continuity still require review',
+             'outlook_basis': outlook['status']}, 3))
+    return result
+
+
+def generate(book, row, diagnostics, fields, evidence, outlook=None):
+    result = [{'kind': 'no-change', **diagnostics['no_change']}]
+    deductions = evidence['field_maintenance']
+    single = []
+    for field in fields:
+        if 'sensitivity_mcm_d_per_unit' not in field or not field['affects_gassco']:
+            continue
+        diagnostic = field.get('profile_diagnostics') or profiles.inspect(book, row, field)
+        for alternative in diagnostic['alternatives']:
+            single.append((field['field'] + ' — ' + alternative['label'],
+                [{'cell': field['cell'], 'after': alternative['manual_component_mcm_d']}], {
+                'anchor': alternative['reason'], 'profile_trace': diagnostic['forecast_profile'],
+                'counterfactual': alternative, 'constraint_status': alternative['constraint_status']}, 1))
+    for d in deductions:
+        difference = d['source_model_difference_mcm_d']
+        if d['verified'] and d['manual_driver_supported'] and production.numeric(difference) and difference > 0:
+            single.append((d['field'] + ' maintenance assumption',
+                [{'cell': d['deduction_cell'], 'after': d['manual_offset_mcm_d'] - difference}], {
+                'anchor': 'Review calibration uplift and manual offset against the source assumption; independent production evidence still required',
+                'source_cell': d['source_cell'], 'source_mcm_d': d['source_assumption_mcm_d'],
+                'effective_mcm_d': d['effective_deduction_mcm_d'], 'evidence': d['evidence'],
+                'comparison': {'same_model_period_and_units': True,
+                    'basis': 'Source-linked monthly workbook rate and independently reproduced effective deduction, both mcm/d',
+                    'confirmed_excess_production_loss': False,
+                    'limitation': 'Historical calibration uplift, manual offsets and capacity-to-production interpretation may justify the difference; current operating comparability is not independently confirmed'},
+                'constraint_status': 'Calibration and manual offsets may be justified; alignment is a conditional alternative, not a confirmed modelling error'}, 2))
+    single += balancing_assumptions(fields, diagnostics, evidence, outlook, single)
+    # Specific corrections precede balancing assumptions. Residual contribution
+    # uses the declared month-end outlook, never an arbitrary residual target.
+    for label, changes, support, priority in single:
+        try:
+            scenario = simulate(book, row, changes, fields, deductions)
+        except (ValueError, TypeError, IndexError, ZeroDivisionError) as exc:
+            result.append({'label': label, 'verification': 'unverified', 'requires_investigation': str(exc)})
+            continue
+        scenario.update(label=label, evidence=support, priority=priority,
+            recommendation_tier='profile correction' if priority == 1 else 'maintenance assumption review' if priority == 2 else 'analyst balancing assumption',
+            future_period_effect='Current-month input only. Later-period formula propagation and shared-facility interactions require review; no future cells are changed')
+        result.append(scenario)
+    quantified = [s for s in result if s.get('changes')]
+    difference = outlook.get('difference_from_workbook_mcm_d') if outlook else None
+    contribution = lambda s: abs(difference) - abs(difference - s['gassco_change_mcm_d']) if production.numeric(difference) else 0
+    quantified.sort(key=lambda s: (s['priority'], -contribution(s), abs(s['gassco_change_mcm_d']), s['label']))
+    result = result[:1] + quantified + [s for s in result[1:] if not s.get('changes')]
+    # Alternative magnitudes on a field are mutually exclusive. Combine only one
+    # per field; reject field/deduction overlap through the simulator as well.
+    independent, used = [], set()
+    owners = {f['cell']: f['column'] for f in fields}
+    owners.update({d['deduction_cell']: d['column'] for d in deductions})
+    residual = difference
+    for scenario in quantified:
+        group = owners.get(scenario['changes'][0]['cell'])
+        improves = not production.numeric(residual) or abs(residual - scenario['gassco_change_mcm_d']) < abs(residual)
+        if group not in used and (scenario['priority'] == 1 or improves):
+            independent.append(scenario)
+            used.add(group)
+            if production.numeric(residual):
+                residual -= scenario['gassco_change_mcm_d']
+    if len(independent) > 1:
+        combination = simulate(book, row, [c for s in independent for c in s['changes']], fields, deductions)
+        combination.update(label='Combined field assumptions', recommendation_tier='combination; inspect component evidence',
+            evidence={'anchor': 'Profile corrections followed by plausible assumptions that reduce the declared month-end residual',
+                      'components': [{'label': s['label'], 'tier': s['recommendation_tier']} for s in independent]}, priority=4)
+        result.append(combination)
+    for scenario in result:
+        if 'gassco_mcm_d' not in scenario:
+            continue
+        scenario.update(suggestion_only=True,
+            unexplained_residual_mcm_d=difference - scenario['gassco_change_mcm_d'] if production.numeric(difference) else None,
+            difference_from_workbook_mcm_d=scenario['gassco_change_mcm_d'],
+            additional_remaining_days_rate_mcm_d=scenario['gassco_change_mcm_d'] * diagnostics['days_in_month'] /
+                diagnostics['remaining_days'] if diagnostics['remaining_days'] else None,
+            gates=['Confirm remaining-month deliverability, depletion and regulatory limits',
+                   'Confirm shared-facility headroom and scheduled maintenance',
+                   'Monthly field correction is not a remaining-days daily rate'])
+        scenario['implied_aggregate_remaining_days_mcm_d'] = (
+            (scenario['gassco_mcm_d'] * diagnostics['days_in_month'] -
+             diagnostics['actual_mtd_mcm_d'] * diagnostics['observed_days']) / diagnostics['remaining_days']
+            if diagnostics['remaining_days'] and diagnostics['complete_daily_coverage'] else None)
+        evaluations = []
+        for change in scenario['changes']:
+            column = owners.get(change['cell'])
+            field = next(f for f in fields if f['column'] == column)
+            diagnostic = field.get('profile_diagnostics') or profiles.inspect(book, row, field, diagnostics['data_as_of'])
+            deduction = next((d for d in deductions if d['column'] == column), None)
+            after = scenario['predicted_cells'][field['cell']]
+            observations = [p for p in diagnostic['history'] if p['observed_mcm_d'] is not None]
+            evaluations.append({'field': field['field'], 'column': column,
+                'existing_forecast_mcm_d': field['cached_mcm_d'], 'proposed_output_mcm_d': after,
+                'field_change_mcm_d': after - field['cached_mcm_d'],
+                'latest_confirmed_actual': observations[-1] if observations else None,
+                'observation_boundary': diagnostic['observation_boundary'],
+                'manual_adjustment': change, 'existing_manual_component_mcm_d': field['manual_component_mcm_d'],
+                'reason_for_review': 'Generic profile creates an isolated monthly dip.' if scenario.get('priority') == 1 else
+                    f"Model maintenance deduction exceeds the source assumption by approximately {scenario['evidence']['effective_mcm_d'] - scenario['evidence']['source_mcm_d']:.2f} mcm/d; verify whether the difference remains appropriate." if scenario.get('priority') == 2 else
+                    'Historical operating range permits a conservative balancing assumption.' if scenario.get('priority') == 3 else scenario['evidence']['anchor'],
+                'maintenance': deduction,
+                'operational_evidence': field.get('operational_evidence') or maintenance.field_events(evidence, field['field'], diagnostics['data_as_of']),
+                'field_remaining_days_rate_mcm_d': None,
+                'remaining_days_limitation': 'No verified daily field actuals for the current month; only the aggregate implied remainder can be calculated',
+                'verification_status': 'Formula-preserving arithmetic verified; operational magnitude conditional',
+                'value_type': 'scenario assumption; suggestion only'})
+        scenario['field_evaluations'] = evaluations
+    return result

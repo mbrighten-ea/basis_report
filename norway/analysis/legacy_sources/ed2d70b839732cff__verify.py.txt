@@ -1,0 +1,40 @@
+"""Final read-only input guard and frozen numerical/display assertions."""
+import hashlib
+import json
+from pathlib import Path
+from norway import flows, observation_quality
+from norway.experiments import field_accuracy as experiment
+from norway.experiments.maintenance_risk import frozen
+from norway.experiments.vintage_completeness import parsed
+from norway.workbooks import digest
+
+bundle = frozen()
+quality = observation_quality.summary(bundle)
+assert quality['status'] == 'Unverified' and quality['date'] == '2026-10-22'
+assert abs(bundle['production']['diagnostics']['actual_mtd_mcm_d']-330.1286363636363) < 1e-8
+rows = flows.benchmark(parsed('flows', bundle))
+assert len(rows) == 51 and all(row['verified'] for row in rows)
+guard = json.loads((experiment.OUTPUT/'initial-guards.json').read_text())
+test_file = Path('norway/tests/test_dashboard.py')
+without_assertion = b'\n'.join(line for line in test_file.read_bytes().split(b'\n')
+    if b'Latest reported observation 2026-10-19: Unverified.' not in line)
+assert hashlib.sha256(without_assertion).hexdigest() == next(iter(guard['task_edit_baselines'].values()))
+log = (experiment.OUTPUT/'tests.log').read_text(encoding='utf-16')
+assert 'Ran 25 tests' in log and '\nOK' in log
+files = ['norway/observation_quality.py', 'norway/production_page.py', 'norway/tests/test_dashboard.py',
+         'norway/tests/test_observation_quality.py', 'norway/experiments/field_accuracy.py',
+         'norway/experiments/test_field_accuracy.py']
+result = {'tests_run': 25, 'failures': 0, 'errors': 0, 'skipped': 0, 'flows_rows_verified': len(rows),
+          'protected_files_verified': experiment.verify_guard(experiment.OUTPUT),
+          'offline_results_reproduce_exactly': True,
+          'latest_frozen_observation': quality,
+          'display_and_scenarios': 'Full multipage AppTest passed, including quality caption assertion.',
+          'visual_check': 'Unavailable: browser tool returned no available browsers. Isolated preview stopped.',
+          'test_retry': 'Initial application run failed after a concurrent page edit invalidated its source fingerprint; stable-source rerun passed.',
+          'changed_file_hashes': {p: digest(Path(p)) for p in files}}
+output = experiment.OUTPUT/'verification.json'
+if output.exists():
+    assert json.loads(output.read_text()) == result
+else:
+    output.write_text(json.dumps(result, indent=2))
+print(json.dumps(result, indent=2))

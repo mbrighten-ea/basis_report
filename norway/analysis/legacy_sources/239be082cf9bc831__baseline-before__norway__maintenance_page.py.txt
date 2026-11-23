@@ -1,0 +1,180 @@
+"""Shared historical capacity outlook and conditional production-loss assumptions."""
+import streamlit as st
+
+from norway import forecast, production_page, ui, ui_session
+
+
+def reset(bundle):
+    ui.reset_maintenance_standard(bundle)
+
+
+def chart(bundle, estimate):
+    return ui.maintenance_outlook_chart(bundle,estimate)
+
+
+def main():
+    st.header('Maintenance')
+    state,bundle,_ = ui.context()
+    outlook,d,scope = ui.maintenance_controls(bundle)
+    outlook.setdefault('maintenance_method','Rolling validation choice')
+    outlook.setdefault('maintenance_scope','Rolling validation choice')
+    st.caption(ui.maintenance_label(bundle))
+    st.caption(ui.production_period_note(bundle))
+    estimate = ui.maintenance_outlook(bundle)
+    risk,net = estimate['new_unplanned'],estimate['net_revisions']
+    left,right = st.columns([.45,.55],gap='medium')
+    with left,st.container(border=True,key='maintenance_history_panel'):
+        st.markdown('### Historical context')
+        ui.plot(ui.maintenance_history_chart(bundle,estimate),
+            'Historical new unplanned capacity envelopes by calendar month, with selected forecast and observed sample range')
+        samples = bundle['maintenance'].get('forecast_history',{}).get('samples',[])
+        complete = [s for s in samples if s.get('complete') and s.get('outcome_cutoff','') < d['data_as_of']+'T23:59:59'
+            and s.get('remaining_days') == d['remaining_days'] and s.get('new_unplanned_remaining_mcm_d') is not None]
+        st.caption(f"{len(complete)} comparable completed months · {d['remaining_days']} days remaining. Red whisker is the selected sample's observed range, not a confidence interval. Missing months are not zero.")
+    with right,st.container(border=True,key='maintenance_detail_panel'):
+        st.markdown('### Current month outlook')
+        ui.plot(chart(bundle,estimate),'Reported capacity, known schedule and incremental new unplanned allowance')
+        st.caption('Blue shading adds the remaining-mean allowance to the known schedule for comparison. Daily timing and further cross-asset overlap are unresolved; this is capacity, not gas loss.')
+    accounting=estimate['monthly_reconciliation']
+    st.markdown('### Monthly maintenance reconciliation')
+    realised,total=st.columns(2)
+    value=accounting['realised_mean_mcm_d']
+    realised.metric('Realised unavailable capacity MTD',f'{value:.2f} mcm/d' if value is not None else 'Unavailable')
+    realised.caption(f"mcm/d unavailable capacity over {d['elapsed_days']} elapsed days")
+    value=accounting['expected_final_month_mean_mcm_d']
+    total.metric('Expected full-month unavailable capacity',f'{value:.2f} mcm/d' if value is not None else 'Unresolved')
+    total.caption(f"mcm/d full-month unavailable-capacity average; method {accounting['selected_method']}")
+    with st.expander('Monthly maintenance accounting'):
+        ui.table([{'Component':label,'Capacity exposure (mcm)':value,'Period':period} for label,value,period in (
+            ('Realised maintenance',accounting['realised_exposure_mcm'],'Elapsed days'),
+            ('Announced future maintenance',accounting['announced_future_exposure_mcm'],'Remaining days'),
+            ('Expected further net change',accounting['further_net_exposure_mcm'],'Remaining days; signed'),
+            ('Expected remaining capacity exposure',accounting['expected_final_month_exposure_mcm']-accounting['realised_exposure_mcm']
+                if accounting['expected_final_month_exposure_mcm'] is not None else None,'Remaining days; announced + signed net change'),
+            ('Expected final total',accounting['expected_final_month_exposure_mcm'],'Full reporting month'))])
+        st.caption('Capacity exposure = sum of daily unavailable-capacity rates × calendar days. This is restricted capacity exposure, not lost gas.')
+        st.caption(accounting['selection_reason']+f"; fitted samples: {accounting['selected_sample_count']}.")
+        st.caption('Total is derived from the known baseline plus direct signed revisions.' if accounting['total_is_derived_from_direct_changes'] else 'Total uses the conditional historical analogue comparator.')
+        st.caption('Positive new-unplanned event risk is separate and is not added again to the signed net change.')
+        ui.table(accounting['validation']['scores'])
+    ui.known_maintenance_control(bundle)
+    ui.maintenance_impact_control(bundle)
+    with st.expander('Advanced maintenance and operating assumptions'):
+        st.caption('Edits are analyst-defined overrides. Reset restores the automatically selected standard method.')
+        primary_override=outlook.get('maintenance_total_loss_override_mcm_d') is not None
+        if primary_override:
+            st.caption('The daily override replaces method, share and scheduled-loss settings. Other operating controls remain active; clear the override to use the detailed maintenance methods.')
+        a,b=st.columns(2)
+        with a:
+            if not primary_override:
+                ui.maintenance_loss_control(bundle,detailed=True)
+            ui.number('Scheduled production loss (mcm/d over remaining days)',outlook,'scheduled_loss_mcm_d','_scheduled_loss_'+scope,
+                min_value=0.,step=.5,disabled=primary_override or not d['remaining_days'] or outlook.get('maintenance_impact_method')=='Capacity headroom',
+                help='Remaining-days average incremental to observed-MTD operating baseline. Multiply by remaining days for lost mcm; divide that volume by calendar-month days for full-month mcm/d. The headroom method replaces this input and also allows scheduled recoveries.')
+        with b:
+            ui.number('Other operating loss (mcm/d over remaining days)',outlook,'additional_loss_mcm_d','_loss_'+scope,
+                min_value=0.,step=.5,disabled=not d['remaining_days'],help='Remaining-days average gas-loss rate after selected maintenance effects, not lost mcm or a full-month adjustment. Exclude overlapping outage risk.')
+            preliminary=forecast.month_end(d,bundle['production']['daily_comparison'],outlook['forecast_inputs'])
+            rate_key='_operating_'+scope
+            if rate_key not in st.session_state:
+                st.session_state[rate_key]=float(preliminary['baseline']['remaining_net_rate_mcm_d'] or d['actual_mtd_mcm_d'])
+            st.number_input('Remaining operating rate (mcm/d)',key=rate_key,min_value=0.,format='%.2f',disabled=not d['remaining_days'],
+                on_change=production_page.set_rate,args=(outlook,rate_key,d,bundle['production']['daily_comparison'],risk))
+            if outlook.get('input_error'):
+                st.error(outlook['input_error'])
+            for label,name,key,choices in (
+                ('Forecast method','maintenance_method','_maintenance_method_', ['Rolling validation choice','Mean','Median']),
+                ('Historical comparison','maintenance_scope','_maintenance_scope_', ['Rolling validation choice','Same month','Same season'])):
+                widget=key+scope
+                if widget not in st.session_state: st.session_state[widget]=outlook[name]
+                st.selectbox(label,choices,key=widget,on_change=ui.remember,args=(outlook,name,widget))
+        standard=outlook['maintenance_standard']['provenance']
+        st.caption('Automatic selection: '+standard['reason'])
+    bridge = ui.production_outlook(bundle)
+    expectation = bridge['scenario_outlook']
+    rates=bridge['maintenance_impact_summary']
+    schedule = accounting['announced_remaining_mean_mcm_d']
+    a,b,c = st.columns(3)
+    a.metric('Known future unavailable capacity',f'{schedule:.2f} mcm/d' if schedule is not None else 'Unavailable')
+    a.caption(f"mcm/d over {d['remaining_days']} remaining days; capacity is not gas loss")
+    value=accounting['further_net_remaining_mean_mcm_d']
+    b.metric('Expected further net capacity change',f'{value:+.2f} mcm/d' if value is not None else 'Unresolved')
+    b.caption('mcm/d over remaining days; includes signed revisions and cancellations')
+    if risk['supported']:
+        st.caption(f"Separate new-unplanned risk: {risk['central_remaining_mcm_d']:.2f} mcm/d remaining ({risk['sample_count']} fitted months). The provisional gas-loss fallback uses this positive risk envelope; it is not a conversion of all net capacity revisions.")
+    resolved=rates['unplanned_loss_selected'] or rates['known_site_coverage_complete']
+    c.metric('Selected gas-loss scenario',f"{rates['net_remaining_production_loss_mcm_d']:.2f} mcm/d" if resolved else 'Unresolved')
+    st.caption(ui.maintenance_reconciliation_text(rates) if resolved else 'Missing impact evidence is not zero production loss')
+    if not rates['known_site_coverage_complete']:
+        st.caption('Known-site incremental gas impact remains unresolved. The automatic quantified loss is the additional unplanned allowance; a daily analyst override replaces the total maintenance assumption.')
+    st.caption(f"Residual before field changes: {bridge['remaining_difference_mcm_d']:+.2f} mcm/d monthly" if bridge['complete'] else 'Month-end reconciliation incomplete')
+    st.markdown('### Site impact summary')
+    sites=bundle['maintenance'].get('site_impact',{}).get('sites',[])
+    def capacity_text(values):
+        if not values: return 'Unresolved'
+        return f'{values[0]:.2f}' if abs(values[1]-values[0])<1e-6 else f'{values[0]:.2f}–{values[1]:.2f}'
+    if sites:
+        ui.table([{'Asset':s['asset'],'Available capacity (mcm/d)':capacity_text(s['available_capacity_range_mcm_d']),
+            'Expected throughput (mcm/d)':f"{s['expected_throughput_mcm_d']:.2f}" if s['expected_throughput_mcm_d'] is not None else 'Unresolved',
+            'Production loss (mcm/d remaining)':f"{s['incremental_production_loss_remaining_mcm_d']:.2f}" if s['incremental_production_loss_remaining_mcm_d'] is not None else 'Unresolved',
+            'Basis':s['basis']} for s in sites])
+        st.caption('mcm/d. Capacity ranges cover published affected hours; gas losses average over remaining days. Shared restrictions are not summed independently. Negative incremental loss indicates recovery.')
+    else:
+        st.caption('Site capacity records are unavailable or no continuing event is reported for this cutoff. No site gas loss is fabricated.')
+    a,b,c = st.columns([1,1,3])
+    if a.button('Save maintenance draft'):
+        snapshot = ui.maintenance_snapshot(bundle)
+        proposal = {'kind':'maintenance','label':'Maintenance / '+risk['method']+' / '+risk['sample_scope'],
+            'maintenance_scenario':snapshot,'changes':[], 'gassco_change_mcm_d':0.,
+            'forecast_assumptions':expectation['inputs']['assumptions'],
+            'expected_month_end_mcm_d':expectation['expected_month_end_mcm_d'],
+            'unexplained_residual_mcm_d':bridge['unexplained_residual_mcm_d'],
+            'evidence_notes':'Classified event-capacity evidence and net revisions are separate from analyst-defined production loss.'}
+        saved = ui_session.save_scenario(state,bundle,proposal,proposal['label'])
+        st.success(f'Draft {saved[:8]} saved in Reviews with source version, assumptions and effects. No Excel update or publication.')
+    c.page_link(str(ui.ROOT / 'norway/production_page.py'),label='Return to Production reconciliation')
+    with st.expander('Events and historical validation'):
+        deliveries=bundle['maintenance'].get('individual_delivery_study',{})
+        st.caption('Individual workbook delivery history: '+deliveries.get('limitation','Not captured; use the explicit external-data refresh to audit individual delivery sources.'))
+        ui.table(deliveries.get('series_coverage',[]))
+        study=bundle['maintenance'].get('delivery_event_study',{})
+        for case in study.get('cases',[]):
+            st.caption(case['month']+' delivery-response study: '+case['physical_headroom_comparison'])
+            ui.table([{'Event':r['event_id'],'Asset':r['asset'],'Route':c['sid'].rsplit('\\',1)[-1],
+                'Before mcm/d':c['pre_median_mcm_d'],'During mcm/d':c['during_median_mcm_d'],
+                'After mcm/d':c['post_median_mcm_d'],'Coincident events':len(r['coincident_events'])}
+                for r in case['event_responses'] for c in r['delivery_comparisons']])
+        st.caption('Flow changes are descriptive delivery responses, not causal production losses. No coefficient replaces the provisional fallback without compatible site routing and validation.')
+        for warning in bundle['maintenance'].get('site_impact',{}).get('warnings',[]):
+            st.caption(warning['reason'])
+        ui.table([{'Asset':s['asset'],'Technical capacity':capacity_text(s['technical_capacity_range_mcm_d']),
+            'Events':', '.join(s['event_ids']),'Reason':'; '.join(s['reasons'])} for s in sites])
+        if net['supported']:
+            st.write(f"Net capacity revisions: {net['central_remaining_mcm_d']:+.2f} mcm/d remaining "
+                f"({net['central_full_month_mcm_d']:+.2f} monthly equivalent). Includes planned revisions and cancellations; never added to the new-event envelope.")
+        if risk['supported']:
+            low,high = risk['observed_range_remaining_mcm_d']
+            st.write(f"Observed unplanned envelopes: {low:.2f} to {high:.2f} mcm/d remaining. "
+                f"New events in {risk['event_frequency']:.0%} of fitted months; mean {risk['mean_new_event_families']:.1f} event families and {risk['mean_remaining_exposed_calendar_days']:.1f} exposed calendar days.")
+            st.caption(f"Cross-asset aggregation sensitivity: {risk['aggregation_sensitivity_upper_remaining_mcm_d']:.2f} mcm/d. Not added to the envelope or net revisions.")
+        events = (bundle['maintenance'].get('events',{}).get('data') or {}).get('events',[])
+        ui.table([{'Asset':e['asset'],'Type':e['classification'],'From':e['start'],'Through':e['end_inclusive'],
+            'Capacity mcm/d':max(e['daily_unavailable_mcm_d'].values(),default=0),
+            'Relevance':'Already elapsed / in MTD' if e['end_inclusive'] <= d['data_as_of'] else 'Continuing restriction' if e['start'] <= d['data_as_of'] else 'Upcoming schedule'} for e in events])
+        ui.table([{'Month':s['month'],'Review date':s['review_date'],'Net revision mcm/d':s['remaining_days_rate_revision_mcm_d'],
+            'New unplanned envelope mcm/d':s.get('new_unplanned_remaining_mcm_d'),
+            'New event families':s['classification'].get('new_event_count'),
+            'Classified archive':s['classification']['supported']} for s in bundle['maintenance'].get('forecast_history',{}).get('samples',[])])
+        for label,model in [('New unplanned envelope',risk),('Net revisions',net)]:
+            st.write(label+' — rolling validation')
+            ui.table([{'Sample':s['scope'],'Method':s['method'],'Holdouts':s['holdout_count'],'MAE mcm/d':s['mae_mcm_d'],
+                'RMSE mcm/d':s['rmse_mcm_d'],
+                'Bias mcm/d':s['bias_mcm_d'],'Range coverage':s['empirical_10_90_range_coverage']} for s in model['backtest']['scores']])
+        st.caption(risk['backtest']['method']+' '+risk['backtest']['limitation'])
+        st.caption('Estimator selection: RMSE for expected unplanned exposure; MAE for signed net revisions. No residual is used in model selection.')
+        st.caption(risk['aggregation_definition'])
+        st.caption(bundle['maintenance'].get('production_impact_assessment',{}).get('conclusion','Production-loss conversion requires binding utilisation, rerouting and event attribution.'))
+
+
+if __name__ == '__main__':
+    main()

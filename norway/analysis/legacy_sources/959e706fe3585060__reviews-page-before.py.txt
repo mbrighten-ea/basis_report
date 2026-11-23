@@ -1,0 +1,89 @@
+"""Scenario decisions, manual verification and compact ChatGPT exchange."""
+from datetime import datetime, timezone
+import json
+
+import streamlit as st
+
+from norway import history, review, ui, ui_session
+
+
+def main():
+    st.subheader('Reviews')
+    state, bundle, _ = ui.context()
+    proposals = history.proposals(state)
+    events = history.history(state)
+    if proposals:
+        ui.table([{'Scenario': p.get('label', p['kind'].title()), 'Type': p['kind'].title(),
+                   'Status': p['review_status'], 'Production impact (mcm/d)': p.get('gassco_change_mcm_d')}
+                  for p in reversed(proposals[-30:])], height=min(310, 34 + 28 * len(proposals[-30:])))
+        identifiers = [p['proposal_id'] for p in reversed(proposals)]
+        lookup = {p['proposal_id']: p for p in proposals}
+        identifier = st.selectbox('Saved scenario', identifiers,
+            format_func=lambda i: lookup[i].get('label', lookup[i]['kind'].title()) + ' · ' + i[:8])
+        with st.form('review_decision'):
+            a, b = st.columns([1, 3])
+            status = a.selectbox('Decision / manual status', ['accepted', 'rejected', 'revised', 'manually applied', 'manually submitted'])
+            reason = b.text_input('Reason')
+            record = st.form_submit_button('Record decision')
+        if record:
+            try:
+                history.decide(state, identifier, status, reason)
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+        if st.button('Verify manually changed snapshot'):
+            try:
+                result = review.verify(state, identifier)
+                if result['matches']:
+                    history.decide(state, identifier, 'verified', 'Registered manual edit matches saved scenario', result)
+                    st.success('Verified; manual submission remains a separate attestation.')
+                else:
+                    st.error('The registered manual edit differs from the saved scenario.')
+                st.json(result)
+            except ValueError as exc:
+                st.error(str(exc))
+        with st.expander('Selected scenario evidence'):
+            st.json(lookup[identifier])
+    else:
+        st.caption('No saved scenarios. Save a suggestion or scenario from Production or Flows.')
+    with st.expander('Retain a wider production residual'):
+        reason = st.text_input('Maintenance, expected revision or operating uncertainty reason')
+        if st.button('Record analyst override'):
+            if not reason.strip():
+                st.error('A reason is required.')
+            else:
+                d = bundle['production']['diagnostics']
+                identifier = ui_session.save_scenario(state, bundle, {'kind': 'no-change', **d['no_change'],
+                    'analyst_override': {'residual_mcm_d': d['deviation_mcm_d'], 'reason': reason,
+                                         'scope': 'this review only; normal policy unchanged'}}, 'Wider residual override')
+                history.decide(state, identifier, 'accepted', reason)
+                st.rerun()
+    st.markdown('**ChatGPT exchange**')
+    export_bundle = {**bundle, 'previous_decisions': events[-50:], 'saved_proposals': proposals[-30:],
+        'display_freshness': {'checked_at': datetime.now(timezone.utc).isoformat(),
+                              'external_ttl_expired': ui_session.external_expired(bundle),
+                              'original_file_status': st.session_state['_original_file_status']}}
+    if st.button('Prepare analysis bundle'):
+        path = review.export(state, export_bundle)
+        st.session_state['prepared_bundle'] = {'run_id': bundle['run_id'], 'name': path.name,
+                                               'payload': path.read_text(encoding='utf-8')}
+    prepared = st.session_state.get('prepared_bundle')
+    if prepared and prepared['run_id'] == bundle['run_id']:
+        st.download_button('Download analysis bundle', prepared['payload'], file_name=prepared['name'],
+                           mime='application/json', on_click='ignore')
+    with st.expander('Import recommendations'):
+        feedback = st.file_uploader('Recommendation JSON', type='json')
+        if feedback and st.button('Import as new proposals'):
+            try:
+                ids = history.import_feedback(state, bundle['run_id'], json.loads(feedback.getvalue().decode('utf-8-sig')))
+                st.success(f'{len(ids)} proposals imported; policies and forecasts unchanged.')
+            except (ValueError, TypeError) as exc:
+                st.error(str(exc))
+    with st.expander('Review history and evidence'):
+        ui.table([{'Time (UTC)': datetime.fromisoformat(e['created']).strftime('%d %b %H:%M'),
+                   'Status': e['status'], 'Reason': e['reason']} for e in events[-40:]])
+        st.json(events[-40:])
+
+
+if __name__ == '__main__':
+    main()

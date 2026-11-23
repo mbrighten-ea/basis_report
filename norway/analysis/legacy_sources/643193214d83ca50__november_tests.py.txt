@@ -1,0 +1,14 @@
+import json,sys,time,unittest
+from pathlib import Path
+from unittest.mock import patch
+ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
+dest=ROOT/'outputs/norway_november_outlook/20261102-01'/sys.argv[1]
+dest.mkdir(parents=True,exist_ok=False)
+suite=unittest.defaultTestLoader.discover(str(ROOT/'norway/tests'),top_level_dir=str(ROOT))
+start=time.perf_counter()
+with (dest/'tests.txt').open('w',encoding='utf-8') as stream,patch('norway.sources.connection',side_effect=AssertionError('Task forbids live reads')):
+    result=unittest.TextTestRunner(stream=stream,verbosity=2).run(suite)
+receipt={'run':result.testsRun,'failures':len(result.failures),'errors':len(result.errors),
+    'skipped':[(t.id(),why) for t,why in result.skipped],'seconds':time.perf_counter()-start}
+(dest/'tests.json').write_text(json.dumps(receipt,indent=2),encoding='utf-8'); print(json.dumps(receipt))
+raise SystemExit(0 if result.wasSuccessful() else 1)

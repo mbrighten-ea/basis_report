@@ -1,0 +1,30 @@
+﻿def field_table(options, model, bundle, name, package):
+    """Absolute forecasts live in the session draft, independently of widget life."""
+    if not options: return
+    columns=[o['field_evaluations'][0]['column'] for o in options]
+    from norway import review_methods
+    scope=bundle['registration_id']+bundle['reporting_month']+bundle['requested_as_of']+review_methods.scope(bundle)
+    key='_field_editor_'+name+scope+str(model.get('editor_revision',0))+'_'+'_'.join(columns)
+    action_key='_candidate_inspect_'+name
+    field_scenarios.editor_changes(model,columns,st.session_state.get(key,{}).get('edited_rows',{}))
+    ranks={r['column']:r for r in package['inventory']}
+    rows=[]
+    for option in options:
+        e=option['field_evaluations'][0]; col=e['column']; choice=model['field_choices'][col]; r=ranks.get(col,{})
+        rows.append({'Include':choice['include'],'Field':e['field'].title(),'Rank':r.get('rank'),
+            'Workbook':e['existing_forecast_mcm_d'],'Max change':r.get('maximum_scenario_change_mcm_d'),
+            'Recommended change':package['allocations'].get(col,{}).get('change_mcm_d',0.),
+            'My forecast':choice['forecast'],'Inspect':'Inspect'})
+    config={c:st.column_config.NumberColumn(format='%+.2f' if 'change' in c else '%.2f',width=100,
+        help='Full-month mcm/d. Calculations retain unrounded values. Maximum scenario change is not physical capacity.')
+        for c in ('Workbook','Max change','Recommended change','My forecast')}
+    config.update({'Field':st.column_config.TextColumn(width=165),
+        'Rank':st.column_config.NumberColumn(format='%d',width=55),
+        'Include':st.column_config.CheckboxColumn(width=65),
+        'Inspect':st.column_config.ButtonColumn('',width=70,type='tertiary',key=action_key,
+            on_click=inspect_field,args=(action_key,columns))})
+    st.data_editor(pd.DataFrame(rows,index=columns),key=key,hide_index=True,column_config=config,
+        disabled=['Field','Rank','Workbook','Max change','Recommended change'],num_rows='fixed',
+        on_change=remember_edits,args=(model,columns,key),
+        alt='Fields in suitability order; select and edit absolute full-month forecasts')
+

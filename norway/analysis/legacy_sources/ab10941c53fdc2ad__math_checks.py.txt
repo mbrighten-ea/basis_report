@@ -1,0 +1,20 @@
+import sys,json,unittest,importlib.util
+from pathlib import Path
+from unittest.mock import patch
+OUT=Path(__file__).parent;ROOT=OUT.parents[2];sys.path.insert(0,str(ROOT))
+from norway.tests import test_maintenance_residual as tests
+spec=importlib.util.spec_from_file_location('norway._before_forecast',OUT/'before/norway/forecast.py')
+before=importlib.util.module_from_spec(spec);spec.loader.exec_module(before)
+receipt={}
+for label,suite in [('before',unittest.defaultTestLoader.loadTestsFromName(
+        'test_three_elapsed_days_have_only_one_tenth_of_the_rate_difference',tests.MaintenanceResidualTests)),
+        ('after',unittest.defaultTestLoader.loadTestsFromModule(tests))]:
+    with (OUT/(label+'-math.log')).open('w',encoding='utf-8') as log:
+        if label=='before':
+            with patch.object(tests,'forecast',before):
+                result=unittest.TextTestRunner(stream=log,verbosity=2).run(suite)
+        else:
+            result=unittest.TextTestRunner(stream=log,verbosity=2).run(suite)
+    receipt[label]={'tests':result.testsRun,'failures':len(result.failures),'errors':len(result.errors),'success':result.wasSuccessful()}
+(OUT/'math-checks.json').write_text(json.dumps(receipt,indent=2),encoding='utf-8')
+print(json.dumps(receipt))

@@ -1,0 +1,102 @@
+"""Exploratory rolling check of historical net-production references.
+
+This is NOT an engine backtest: publication vintages, original workbook forecasts
+and contemporaneous maintenance information are unavailable. A two-observation-
+month lead is held fixed; all models use the same historical data at each origin.
+Evaluation months are January 2025-August 2026, a reused diagnostic sample rather
+than a protected holdout. No model is selected or deployed by this script.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import json
+import math
+from pathlib import Path
+import statistics
+
+from diagnose_fields import month_index, numeric, trend
+
+
+def predictions(history: list[dict], target: dt.datetime) -> dict[str, float] | None:
+    if len(history) < 12:
+        return None
+    same_month = [item["rate"] for item in history
+                  if item["date"].month == target.month
+                  and target.year - 3 <= item["date"].year < target.year]
+    if len(same_month) < 2:
+        return None
+    robust = trend(history, 6, target)
+    if robust is None or not robust["consecutive_months"]:
+        return None
+    return {
+        "latest_observation": history[-1]["rate"],
+        "recent_three_month_median": statistics.median(x["rate"] for x in history[-3:]),
+        "robust_six_month_trend": robust["projected_mcm_d"],
+        "prior_same_month_median": statistics.median(same_month),
+    }
+
+
+def run(root: Path) -> tuple[list, list]:
+    bundle = json.loads((root / "field_evidence.json").read_text(encoding="utf-8"))
+    forecasts = []
+    summary = []
+    for field in bundle["fields"]:
+        if (not numeric(field["forecast_mcm_d"]) or field["forecast_mcm_d"] <= 0
+                or field["pipeline_coefficient"] <= 0):
+            continue
+        history = [{**item, "date": dt.datetime.fromisoformat(item["date"])}
+                   for item in field["raw_history"]]
+        # Remove only leading pre-production zeros; internal reported zeros remain.
+        first_positive = next((i for i, x in enumerate(history) if x["rate"] > 0), len(history))
+        history = history[first_positive:]
+        field_rows = []
+        for actual in history:
+            target = actual["date"]
+            if not dt.datetime(2025, 1, 1) <= target <= dt.datetime(2026, 8, 1):
+                continue
+            available = [x for x in history
+                         if month_index(x["date"]) <= month_index(target) - 2]
+            estimates = predictions(available, target)
+            if estimates is None:
+                continue
+            for method, forecast in estimates.items():
+                error = forecast - actual["rate"]
+                field_rows.append({
+                    "field": field["field"], "target_month": target.strftime("%Y-%m"),
+                    "last_input_month": available[-1]["date"].strftime("%Y-%m"),
+                    "method": method, "forecast_mcm_d": forecast,
+                    "actual_mcm_d": actual["rate"], "error_mcm_d": error,
+                    "absolute_error_mcm_d": abs(error),
+                    "target_source_cells": ";".join(actual["source_cells"]),
+                })
+        forecasts.extend(field_rows)
+        for method in sorted({x["method"] for x in field_rows}):
+            rows = [x for x in field_rows if x["method"] == method]
+            errors = [x["error_mcm_d"] for x in rows]
+            summary.append({
+                "field": field["field"], "method": method, "origins": len(rows),
+                "mae_mcm_d": statistics.mean(abs(x) for x in errors),
+                "rmse_mcm_d": math.sqrt(statistics.mean(x*x for x in errors)),
+                "bias_mcm_d": statistics.mean(errors),
+            })
+    for filename, rows in [("historical_comparison.csv", summary),
+                            ("historical_errors.csv", forecasts)]:
+        with (root / filename).open("w", newline="", encoding="utf-8-sig") as handle:
+            if rows:
+                writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+    print("Fields with common model comparisons:", len({x['field'] for x in summary}))
+    print("Field/origin comparisons:", len(forecasts) // 4)
+    for name in ["AASTA HANSTEEN", "FRAM", "GINA KROG", "HEIDRUN", "SKARV", "TROLL", "GUDRUN"]:
+        print(name, [(x['method'], x['origins'], round(x['mae_mcm_d'], 3), round(x['rmse_mcm_d'], 3))
+                     for x in summary if x['field'] == name])
+    return forecasts, summary
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parent)
+    run(parser.parse_args().output)

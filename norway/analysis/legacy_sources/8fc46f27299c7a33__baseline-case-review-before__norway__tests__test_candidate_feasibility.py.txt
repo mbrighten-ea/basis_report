@@ -1,0 +1,166 @@
+"""Separate forecast concerns from uncertain and verified operating constraints."""
+import copy
+import json
+import unittest
+from unittest.mock import patch
+
+from norway import candidates, history, production, review
+from norway.tests.test_candidates import fixture, run
+from norway.tests.reference import reference_opened
+from norway.workbooks import DEFAULT_STATE, digest
+
+
+def shared(f, headroom=None, **changes):
+    for field in f[1]:
+        field['operational_evidence'] = {'matching_events': [{'asset':'Synthetic plant', 'relationship':'shared infrastructure',
+            'start':f[2]['data_as_of'], 'end_inclusive':f[2]['data_as_of'][:7]+'-28'}],
+            'event_read_available':True, 'coverage_warnings':[]}
+        if headroom is not None:
+            field['shared_facility_capacity'] = [{'asset':'Synthetic plant','verified':True,
+                'month':f[2]['data_as_of'][:7], 'unit':'mcm/d','rate_basis':'monthly_average',
+                'effective_capacity_mcm_d':100.+headroom,'expected_throughput_mcm_d':100.,
+                'field_response_mcm_d_per_mcm_d':1., 'evidence':'Explicit synthetic operating assessment', **changes}]
+    return f
+
+
+def all_reviews(f):
+    return candidates.generate(f[0],100,f[2],f[1],f[3],{'difference_from_workbook_mcm_d':8.})[1:]
+
+
+class FeasibilityTests(unittest.TestCase):
+    def test_unknown_overlap_qualifies_but_preserves_original_profile_proposal(self):
+        f = shared(fixture())
+        before = copy.deepcopy(f[0])
+        s = all_reviews(f)[0]
+        self.assertEqual(s['rule_id'],'PROFILE_EXTREMUM')
+        self.assertEqual(s['adjustment_outcome'],'Conditional candidate')
+        self.assertTrue(s['scenario_available'])
+        self.assertAlmostEqual(s['gassco_change_mcm_d'],4.)
+        self.assertIn('upward adjustment requires shared-facility capacity review',s['field_evaluations'][0]['reason_for_review'])
+        self.assertEqual(f[0],before)
+        self.assertEqual(all_reviews(f),all_reviews(f))
+
+    def test_same_anomaly_and_capacity_rules_in_other_months_and_fields(self):
+        for month in ('2026-01','2026-07','2026-10','2026-12'):
+            for headroom, effect in ((None,4.),(.5,.5),(10.,4.)):
+                with self.subTest(month=month,headroom=headroom):
+                    f = shared(fixture(month=month,values=(6.,6.)),headroom)
+                    result = all_reviews(f)
+                    singles = [s for s in result if s['priority']==1]
+                    self.assertEqual(len(singles),2)
+                    self.assertTrue(all(abs(s['gassco_change_mcm_d']-effect)<1e-8 for s in singles))
+
+    def test_verified_binding_constraint_limits_range(self):
+        s = all_reviews(shared(fixture(), .6))[0]
+        e = s['field_evaluations'][0]
+        self.assertEqual(s['adjustment_outcome'],'Adjustment supported')
+        self.assertAlmostEqual(s['gassco_change_mcm_d'],.6)
+        self.assertAlmostEqual(e['adjustment_range']['maximum_change_mcm_d'],.6)
+        self.assertAlmostEqual(e['feasibility']['diagnostic_target_mcm_d'],10.)
+        self.assertIn('limited by verified capacity',e['reason_for_review'])
+
+    def test_verified_zero_headroom_prevents_inputs_but_keeps_concern(self):
+        f = shared(fixture(),0.)
+        s = all_reviews(f)[0]
+        self.assertEqual(s['adjustment_outcome'],'Adjustment contradicted')
+        self.assertTrue(s['review_only'])
+        self.assertFalse(s['scenario_available'])
+        self.assertEqual(s['changes'],[])
+        self.assertEqual(s['field_evaluations'][0]['field_change_mcm_d'],0.)
+        self.assertEqual(s['evidence']['metrics']['anchor_mcm_d'],10.)
+        self.assertTrue(f[1][0]['candidate_diagnostics']['selected'])
+
+    def test_non_binding_capacity_after_restriction_has_no_lost_production(self):
+        f = shared(fixture(),10.)
+        s = all_reviews(f)[0]
+        self.assertEqual(s['adjustment_outcome'],'Adjustment supported')
+        self.assertAlmostEqual(s['gassco_change_mcm_d'],4.)
+        self.assertFalse(s['evidence']['feasibility']['magnitude_limited'])
+        self.assertNotIn('production_loss_mcm_d',s['evidence']['feasibility'])
+
+    def test_uncertain_capacity_and_incompatible_units_never_become_binding_limits(self):
+        for changes in ({'verified':False},{'unit':'bcm'},{'rate_basis':'remaining_days_mean'},
+                        {'field_response_mcm_d_per_mcm_d':None},{'available_at':'2027-01-01'}):
+            with self.subTest(changes=changes):
+                s = all_reviews(shared(fixture(),0.,**changes))[0]
+                self.assertEqual(s['adjustment_outcome'],'Conditional candidate')
+                self.assertAlmostEqual(s['gassco_change_mcm_d'],4.)
+
+    def test_missing_operational_and_observation_data_do_not_erase_strong_profile(self):
+        f = fixture(observations=False)
+        f[1][0]['operational_evidence'] = {'matching_events':[],'event_read_available':False,'coverage_warnings':['Incomplete catalogue']}
+        s = all_reviews(f)[0]
+        self.assertEqual(s['adjustment_outcome'],'Conditional candidate')
+        self.assertEqual(s['rule_id'],'PROFILE_EXTREMUM')
+        self.assertGreater(s['gassco_change_mcm_d'],0.)
+
+    def test_combinations_cannot_double_spend_verified_shared_headroom(self):
+        result = all_reviews(shared(fixture(values=(6.,6.)),5.))
+        self.assertEqual(len([s for s in result if s.get('changes') and s['priority']<3]),2)
+        for s in result:
+            if s.get('package_type'):
+                self.assertLessEqual(s['gassco_change_mcm_d'],5.+1e-8)
+        broad=next(s for s in result if s.get('package_type')=='Broad-coverage')
+        self.assertAlmostEqual(broad['gassco_change_mcm_d'],5.)
+        self.assertEqual(len(broad['changes']),2)
+
+    def test_binding_capacity_does_not_erase_diagnostic_priority(self):
+        f = fixture(values=(2.,6.))
+        f[1][0]['verified_operating_limits'] = {'maximum_mcm_d':2.,'evidence':'Synthetic binding limit'}
+        first = all_reviews(f)[0]
+        self.assertEqual(first['field_evaluations'][0]['column'],'J')
+        self.assertEqual(first['adjustment_outcome'],'Adjustment contradicted')
+        self.assertTrue(first['review_only'])
+
+    def test_field_response_factor_is_verified_before_headroom_conversion(self):
+        s = all_reviews(shared(fixture(),1.,field_response_mcm_d_per_mcm_d=2.))[0]
+        self.assertAlmostEqual(s['gassco_change_mcm_d'],.5)
+
+
+class HaltenConstraintRegression(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with reference_opened() as (record,books):
+            cls.record,cls.book = record,books['production']
+        cls.hashes = {s['original_path']:digest(s['original_path']) for s in cls.record['sources'].values()}
+        with history.database(DEFAULT_STATE) as db:
+            row = db.execute('''SELECT payload FROM runs WHERE json_extract(payload,'$.registration_id')=?
+                AND json_extract(payload,'$.maintenance.historical_additions.summary_supported')=1 ORDER BY rowid DESC LIMIT 1''',
+                (record['id'],)).fetchone()
+        if not row:
+            raise unittest.SkipTest('Saved operational catalogue unavailable')
+        cls.bundle=json.loads(row[0])
+
+    @classmethod
+    def tearDownClass(cls):
+        assert cls.hashes=={p:digest(p) for p in cls.hashes}
+
+    def test_halten_with_actual_saved_karsto_overlap_remains_conditional(self):
+        b = copy.deepcopy(self.bundle)
+        p=b['production']
+        fields=p['field_registry']
+        halten=next(f for f in fields if f['column']=='GK')
+        self.assertTrue(halten['operational_evidence']['matching_events'])
+        with patch('norway.sources.connection',side_effect=AssertionError('No API call')):
+            result=candidates.generate(self.book,b['validation']['production_row'],p['diagnostics'],fields,b['maintenance'],p['conditional_forecast'])
+        s=next(s for s in result if s.get('rule_id')=='PROFILE_EXTREMUM' and s['field_evaluations'][0]['column']=='GK')
+        self.assertEqual(s['adjustment_outcome'],'Conditional candidate')
+        self.assertAlmostEqual(s['field_evaluations'][0]['existing_forecast_mcm_d'],6.003020810759608)
+        self.assertAlmostEqual(s['field_evaluations'][0]['proposed_output_mcm_d'],7.746359920260412)
+        self.assertAlmostEqual(s['gassco_change_mcm_d'],1.7433391095)
+        self.assertAlmostEqual(s['changes'][0]['after'],5.7433391095)
+        self.assertIn('upward adjustment requires shared-facility capacity review',s['field_evaluations'][0]['reason_for_review'])
+        from norway.field_evidence import sizing_steps
+        rows,_=sizing_steps(halten,s['field_evaluations'][0])
+        values={row['Step']:row['Value'] for row in rows}
+        self.assertAlmostEqual(values['Final suggested field forecast'],7.746359920260412)
+        self.assertAlmostEqual(values['Suggested field change'],1.7433391095)
+        self.assertEqual(values['Final manual control'],s['changes'][0]['after'])
+        self.assertFalse(s['applied'] or s['published'])
+        self.assertFalse(halten['profile_diagnostics']['forecast_profile']['direct_repeat_of_previous_year_actual'])
+        # The same field, without a name match, produces the same measured action.
+        halten['field']='Unrelated synthetic name'
+        again=candidates.generate(self.book,b['validation']['production_row'],p['diagnostics'],fields,b['maintenance'],p['conditional_forecast'])
+        renamed=next(s for s in again if s.get('rule_id')=='PROFILE_EXTREMUM' and s['field_evaluations'][0]['column']=='GK')
+        self.assertEqual(s['changes'],renamed['changes'])
+        self.assertEqual(s['adjustment_outcome'],renamed['adjustment_outcome'])

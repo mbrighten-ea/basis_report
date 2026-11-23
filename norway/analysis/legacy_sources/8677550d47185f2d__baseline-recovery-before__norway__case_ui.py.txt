@@ -1,0 +1,84 @@
+﻿"""Investigative field view. Scenario editing stays on Production."""
+import pandas as pd
+import streamlit as st
+from . import field_evidence, production, ui
+
+STATUS={'No change supported':'No clear reason to change','Investigation only':'Needs investigation',
+    'Balancing opportunity':'Balancing option','Conditional adjustment':'Needs operating verification',
+    'Outside target / inactive':'Outside adjustment scope'}
+
+
+def rate(value):
+    return f'{value:.4f}' if production.numeric(value) else 'Not established'
+
+
+def details(field,record,bundle,analyst=None,package=None):
+    g=record['generated_evidence']; d=record['decision']; construction=g['construction']
+    row=next((r for r in (package or {}).get('inventory',[]) if r['column']==field['column']),{})
+    allocated=(package or {}).get('allocations',{}).get(field['column'])
+    package_value=(package or {}).get('selected_forecasts',{}).get(field['column'])
+    st.markdown(f"**{field['field'].title()}** · {STATUS.get(d['status'],d['status'])}")
+    chart,explanation=st.columns([.65,.35])
+    with chart:
+        ui.plot(field_evidence.monthly_chart(field,bundle['reporting_month'],record,analyst,
+            package_value=package_value),
+            'Actual monthly gas, workbook forecast, independent case, package forecast and active analyst scenario')
+    with explanation:
+        st.markdown('**Why might the forecast change?**')
+        st.write(d['reason'])
+        deduction=construction.get('explicit_deduction')
+        if deduction:
+            st.caption(f"Underlying {rate(deduction['gross_mcm_d'])} minus effective maintenance {rate(deduction['effective_deduction_mcm_d'])} = net {rate(field['cached_mcm_d'])} mcm/d. Active branch: {construction['active_maintenance_branch']}.")
+            st.caption(f"Maintenance offset {deduction['manual_offset_mcm_d']:+.4f} is already included.")
+        else:
+            st.caption(construction['forecast_construction']+'. Existing manual input '+rate(construction.get('existing_manual_mcm_d'))+' mcm/d is included once.')
+        st.markdown('**How much change looks reasonable?**')
+        st.write('Maximum scenario change: '+(f"{row['maximum_scenario_change_mcm_d']:+.4f} mcm/d" if production.numeric(row.get('maximum_scenario_change_mcm_d')) else 'No defensible executable change in the required direction.'))
+        cases=row.get('case_options',[])
+        conditions=list(dict.fromkeys(c for item in cases for c in item['counter_evidence']))
+        for message in conditions[:2]: st.caption(message)
+        if row.get('excluded_reasons'): st.caption('; '.join(row['excluded_reasons']))
+        st.markdown('**Why was this amount recommended?**')
+        if allocated:
+            st.write(f"Suitability rank {row['rank']}. "+allocated['ranking_reason']+'. '+allocated['allocation_reason'])
+            st.caption('Package assumption: '+allocated['assumption']+'.')
+            skipped=[c for c in (package or {}).get('trace',[]) if c['column']==field['column']]
+            if skipped: st.caption('The full '+skipped[0]['case_id']+' case is retained separately; it does not fit the target as a whole or coexist with the selected cases.')
+        elif field['column'] in (package or {}).get('pinned_forecasts',{}):
+            st.write('Your pinned manual forecast is retained. Fill remainder allocates other compatible fields around it.')
+        elif row.get('rank'):
+            st.write(f"Suitability rank {row['rank']}; retained as an alternative because earlier compatible cases fill the target, or this full correction does not fit.")
+        else: st.write('No package allocation. '+('; '.join(g['scope_issues']) or 'No credible executable directional case.'))
+        st.markdown('**What have I selected?**')
+        if production.numeric(analyst):
+            change=analyst-field['cached_mcm_d']
+            st.write(f"Your active forecast: {analyst:.4f} mcm/d ({change:+.4f}).")
+            if not allocated or abs(analyst-allocated['forecast_mcm_d'])>1e-8:
+                st.caption('Your selected forecast differs from the recommended package.')
+        else: st.write('Not selected. Any remembered manual value is not applied.')
+    a,b=st.columns(2)
+    with a:
+        ui.plot(field_evidence.adjustment_chart(field,record,row,analyst),'Signed scenario scope, package change and selected change; not verified physical capacity')
+    with b:
+        ui.plot(field_evidence.supporting_chart(record),'Historical net references compared with current net and underlying workbook forecast')
+        history=g['historical_evidence_range']
+        st.caption('Historical evidence range: '+rate(history['lower_mcm_d'])+' to '+rate(history['upper_mcm_d'])+' mcm/d. '+history['explanation']+'.')
+    maintenance=construction.get('maintenance_comparison') or {}
+    st.caption('Maintenance: workbook source '+rate(maintenance.get('workbook_source_mcm_d'))+
+        '; latest model assumption '+rate(maintenance.get('latest_model_assumption_mcm_d'))+
+        ' mcm/d. '+('; '.join(maintenance.get('conditions',[])) or 'Current maintenance deduction already included.'))
+    if maintenance.get('restrictions'):
+        st.caption('Relevant restrictions: '+', '.join(str(e['asset'])+' '+e['start']+' to '+e['end_inclusive'] for e in maintenance['restrictions']))
+    for message in g['scope_issues']: st.caption(message)
+    if not d['physical_limit']: st.caption('Physical production limit not established. Software input limits are separate. Later months remain workbook values.')
+    with st.expander('Possible forecast scenarios and evidence'):
+        st.dataframe(pd.DataFrame([{'Scenario':c['id'],'Forecast (mcm/d)':c['forecast_mcm_d'],
+            'Changed assumption':c['assumption_replaced'],'Needs verification':'; '.join(c['counter_evidence'])}
+            for c in d['cases']]),hide_index=True,alt='Baseline and named coherent field forecast alternatives')
+        for fact in record['curated_context']: st.caption(fact['id']+' · '+fact['published_at']+' · '+fact['text'])
+        for message in g['counter_evidence']: st.caption(message)
+    with st.expander('Technical trace and manual Excel instructions'):
+        bounds=d.get('executable_control_range')
+        if bounds: st.caption('Verified control: '+bounds['cell']+'. Only the review month is changed; preserve the formula and use the scenario manual input shown in Production/Reviews.')
+        st.json({'record':record,'allocation':allocated},expanded=False)
+

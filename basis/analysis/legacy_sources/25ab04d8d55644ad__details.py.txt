@@ -1,0 +1,29 @@
+import json
+from pathlib import Path
+import re
+from openpyxl.utils.datetime import from_excel
+
+OUT = Path(__file__).resolve().parent
+wbs = json.loads((OUT / 'workbook-evidence.json').read_text())
+sources = json.loads((OUT / 'source-evidence.json').read_text())
+print('MODEL CATALOGUE', json.dumps(sources['catalogue']['replacement_model']))
+for wb in wbs:
+    if 'Belgian' in wb['file']:
+        print(wb['file'])
+        for name in ['monthly regression', 'Virtualys regression', 'Virtualys regression check', 'Virtualys regression inputs', 'FR storage regression']:
+            cells = wb['evidence'].get(name, [])
+            print(name, json.dumps([c for c in cells if int(re.search(r'\d+', c['cell'])[0]) <= 24][:80]))
+        cells = wb['evidence']['Supply sorted & forecasts']
+        print('FRANCE SUPPLY', json.dumps([c for c in cells if re.fullmatch(r'[Q-Z](23|24|25|26|172|173|174|180|181|182)',c['cell'])]))
+        cells = wb['evidence']['Balance']
+        print('BALANCE', json.dumps([c for c in cells if re.fullmatch(r'(B|W|AF|AJ)(160|161|162|172|173|174)',c['cell'])]))
+    if 'UK' in wb['file']:
+        for name in ['Balance','StorageM']:
+            cells=wb['evidence'][name]
+            print(name,json.dumps([c for c in cells if (name=='Balance' and re.fullmatch(r'(B|U|V|AB|AC|AD|AR)(151|152|153|163|164|165)',c['cell']))
+                  or (name=='StorageM' and re.fullmatch(r'[ABC](9|10|11|12|13|14|15|16|17|18|19|20)',c['cell']))]))
+    if wb['file']=='Basis report master file.xlsx':
+        for name in ['NBP backtesting','ZTP backtesting','NBP_abs_error']:
+            cells=wb['evidence'][name]
+            print(name,'latest rows',json.dumps([c for c in cells if re.fullmatch(r'(B|C|D|F|G|H|I|J|K)(8[4-9]|13[7-9]|14[0-1])',c['cell'])]))
+        print('CHARTS',json.dumps([c for c in wb['charts'] if any(re.search(r'NBP|ZTP',r) for r in c['references'])]))

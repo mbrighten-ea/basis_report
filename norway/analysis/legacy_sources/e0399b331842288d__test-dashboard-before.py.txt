@@ -1,0 +1,123 @@
+"""Multipage interactions, durable drafts and explicit-only refresh operations."""
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import tempfile
+import shutil
+import unittest
+from unittest.mock import patch
+
+from streamlit.testing.v1 import AppTest
+
+from norway import history, ui_session
+from norway.ui import line_chart
+from norway.workbooks import DEFAULT_STATE, PARSER_VERSION, ROOT, digest, ingest, state_path
+
+
+class SessionTests(unittest.TestCase):
+    def test_external_update_is_explicit_and_bound_to_snapshot(self):
+        bundle = {'reporting_month': '2026-10', 'requested_as_of': '2026-10-19', 'registration_id': 'selected'}
+        with patch('norway.ui_session.calculate', return_value={'run_id': 'new'}) as calculate, \
+                patch('norway.ui_session.ingest', side_effect=AssertionError('External refresh cannot ingest')):
+            self.assertEqual(ui_session.update_external('state', bundle), {'run_id': 'new'})
+        calculate.assert_called_once_with('state', '2026-10', '2026-10-19', 'selected', live=True)
+
+    def test_registration_and_period_change_remain_offline(self):
+        with patch('norway.ui_session.ingest', return_value={'id': 'new-snapshot'}) as register, \
+                patch('norway.ui_session.calculate', return_value={}) as calculate:
+            ui_session.register_inputs('state', Path('production.xlsx'), Path('flows.xlsx'), '2026-10', '2026-10-19')
+            register.assert_called_once_with(Path('production.xlsx'), Path('flows.xlsx'), 'state', force=False)
+            calculate.assert_called_once_with('state', '2026-10', '2026-10-19', 'new-snapshot')
+            calculate.reset_mock()
+            ui_session.change_period('state', {'registration_id': 'selected'}, '2026-11', '2026-11-02')
+            calculate.assert_called_once_with('state', '2026-11', '2026-11-02', 'selected')
+
+    def test_expiry_is_a_pure_notice_not_an_external_request(self):
+        old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+        b = {'maintenance': {'retrieval_evidence': [{'available': True, 'ttl_seconds': 1800, 'retrieved_at': old}]},
+             'prices': {'available': False}, 'source_freshness': {}}
+        with patch('norway.sources.connection', side_effect=AssertionError('Expiry must not fetch')):
+            self.assertTrue(ui_session.external_expired(b))
+
+    def test_field_history_has_numeric_trace_and_date_axis(self):
+        fig = line_chart([{'month': '2026-01', 'value': 2}, {'month': '2026-02', 'value': 3}],
+                         'month', [('value', 'Field output', '#1b3348')])
+        self.assertEqual(list(fig.data[0].y), [2, 3])
+        self.assertEqual(fig.layout.xaxis.type, 'date')
+        self.assertEqual(fig.layout.yaxis.title.text, 'mcm/d')
+
+
+class DashboardTests(unittest.TestCase):
+    def test_pages_preserve_scenarios_and_never_refresh_implicitly(self):
+        originals = [ROOT / 'excel_files' / f'Norwegian {role} model MB_COPY.xlsx' for role in ('production', 'flows')]
+        if not all(p.exists() for p in originals):
+            self.skipTest('Private reference workbooks absent')
+        hashes = [digest(p) for p in originals]
+        with tempfile.TemporaryDirectory(dir=ROOT / 'outputs', prefix='norway-ui-test-') as tmp:
+            state = Path(tmp)
+            # Reuse only matching immutable parse fixtures, not the analyst's review log.
+            parsed = state_path(state) / 'parsed'
+            parsed.mkdir()
+            for sha in hashes:
+                source = DEFAULT_STATE / '.state/parsed' / f'{sha}-{PARSER_VERSION}.json'
+                if source.is_file():
+                    shutil.copyfile(source, parsed / source.name)
+            ingest(*originals, state)
+            bundle = ui_session.calculate(state, '2026-10', '2026-10-19')
+            with patch('norway.workbooks.DEFAULT_STATE', state), \
+                    patch('norway.ui_session.calculate', side_effect=AssertionError('Rerun must reuse saved evidence')) as calculate, \
+                    patch('norway.ui_session.ingest', side_effect=AssertionError('Implicit ingestion forbidden')) as register, \
+                    patch('norway.sources.connection', side_effect=AssertionError('Implicit external retrieval forbidden')):
+                at = AppTest.from_file(str(ROOT / 'norway/dashboard.py')).run(timeout=90)
+                self.assertEqual(len(at.exception), 0, list(at.exception))
+                self.assertEqual([x.value for x in at.subheader], ['Production'])
+                self.assertFalse(any(x.label == 'Force refresh' for x in at.button))
+                self.assertFalse(any(x.label == 'Register new workbook snapshot' for x in at.button))
+                self.assertTrue(any('actual − forecast' in x.value and '+4.65' in x.value for x in at.markdown))
+                at.switch_page('flows_page.py').run(timeout=90)
+                self.assertEqual([x.value for x in at.subheader], ['Flows'])
+                aa = next(x for x in at.number_input if x.label == 'France / Belgium')
+                aa.set_value(-2.).run(timeout=90)
+                self.assertTrue(any('no effect' in x.value for x in at.caption))
+                next(x for x in at.button if x.label == 'Save scenario').click().run(timeout=90)
+                self.assertEqual(history.proposals(state)[-1]['kind'], 'flows')
+                at.switch_page('reviews_page.py').run(timeout=90)
+                self.assertEqual([x.value for x in at.subheader], ['Reviews'])
+                next(x for x in at.text_input if x.label == 'Reason').set_value('Analyst reviewed arithmetic')
+                next(x for x in at.button if x.label == 'Record decision').click().run(timeout=90)
+                self.assertEqual(history.history(state)[-1]['status'], 'accepted')
+                at.switch_page('flows_page.py').run(timeout=90)
+                self.assertEqual(next(x for x in at.number_input if x.label == 'France / Belgium').value, -2.)
+                next(x for x in at.number_input if x.label == 'Netherlands / Germany').set_value(200.).run(timeout=90)
+                self.assertTrue(any('capacity exceeded' in x.value for x in at.markdown))
+                next(x for x in at.button if x.label == 'Reset scenario').click().run(timeout=90)
+                self.assertEqual(next(x for x in at.number_input if x.label == 'France / Belgium').value, -3.)
+                at.switch_page('production_page.py').run(timeout=90)
+                field = next(x for x in at.selectbox if x.label == 'Inspect field')
+                field.select('Ormen Lange').run(timeout=90)
+                control = next(x for x in at.number_input if x.label.startswith('Hypothetical manual component'))
+                control.set_value(-4.4).run(timeout=90)
+                self.assertTrue(any('Total **' in x.value and 'impact **+0.40' in x.value for x in at.markdown))
+                at.switch_page('flows_page.py').run(timeout=90)
+                at.switch_page('production_page.py').run(timeout=90)
+                self.assertEqual(next(x for x in at.number_input if x.label.startswith('Hypothetical manual component')).value, -4.4)
+                next(x for x in at.button if x.label == 'Settings').click().run(timeout=90)
+                self.assertTrue(any(x.label == 'Register new workbook snapshot' for x in at.button))
+                next(x for x in at.text_input if x.label == 'Reporting month').set_value('2026-11').run(timeout=90)
+                self.assertEqual(at.session_state['review_bundle']['reporting_month'], '2026-10')
+                calculate.assert_not_called()
+                register.assert_not_called()
+                self.assertEqual(len(at.exception), 0, list(at.exception))
+                # The dialog remains open on full reruns until a deliberate dismissal/action.
+                next(x for x in at.button if x.label == 'Settings').click().run(timeout=90)
+                with patch('norway.ui_session.update_external', return_value=bundle) as update:
+                    next(x for x in at.button if x.label == 'Update external data').click().run(timeout=90)
+                    update.assert_called_once()
+                next(x for x in at.button if x.label == 'Settings').click().run(timeout=90)
+                with patch('norway.ui_session.register_inputs', return_value=bundle) as explicit_register:
+                    next(x for x in at.button if x.label == 'Register new workbook snapshot').click().run(timeout=90)
+                    explicit_register.assert_called_once()
+            self.assertEqual(hashes, [digest(p) for p in originals])
+
+
+if __name__ == '__main__':
+    unittest.main()
