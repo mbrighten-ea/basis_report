@@ -1,8 +1,0 @@
-# Already available in the approved shared environment. Do not install/change it without approval.
-openpyxl>=3.1
-pandas>=2.2
-plotly>=5
-streamlit>=1.65,<2
-# Optional live reads reuse the existing extract_basis/extract_eod dependencies:
-shooju
-python-dotenv

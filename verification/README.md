@@ -5,17 +5,19 @@ pytest suite, with no application changes, new packages, browser exporters, web
 server or browser automation. Existing modelling tests remain authoritative.
 
 ```powershell
-$runPath = Join-Path (Get-Location) ('outputs/browser_free_verification/' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
-New-Item -ItemType Directory -Force "$runPath/temp" | Out-Null
-$env:TEMP = "$runPath/temp"
-$env:TMP = $env:TEMP
-$env:PYTHONDONTWRITEBYTECODE = '1'
-& 'C:/Users/martell.brighten/Documents/repos/.envs/env1.0/python.exe' -B -m pytest verification norway/tests/test_production_chart.py norway/tests/test_monthly_review.py -q -rs -p no:cacheprovider --basetemp="$runPath/pytest-tmp" --verification-artifacts="$runPath" --junitxml="$runPath/pytest.xml"
+$runPath = Join-Path (Get-Location) ('outputs/verification/browser-free_' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+New-Item -ItemType Directory -Force $runPath | Out-Null
+& 'C:/Users/martell.brighten/Documents/repos/.envs/env1.0/python.exe' -B report_outputs.py verification -m pytest verification norway/tests/test_production_chart.py norway/tests/test_monthly_review.py -q -rs -p no:cacheprovider --verification-artifacts="$runPath" --junitxml="$runPath/pytest.xml"
 ```
 
 Use `-m pytest verification` alone for just the new interface/report checks.
 Keep outputs local: generated evidence includes private saved report content.
-Without `--verification-artifacts`, evidence goes to pytest temporary directories.
+Without `--verification-artifacts`, evidence is disposable and is removed by the
+output helper when the child exits. General runtime scratch (including AppTest
+source generation) stays under `verification/.runtime-*`; explicit review stores
+use data-only `outputs/.tmp/` scratch. Retained evidence and ZIPs must never contain
+Python source, copied source snapshots or bytecode. Keep only useful final evidence;
+the retained 9 November test receipt is identified below.
 
 ## What this repository actually runs
 
@@ -31,12 +33,14 @@ Without `--verification-artifacts`, evidence goes to pytest temporary directorie
   report with inline SVG, tables and relative links to XLSX/Markdown companions.
   Tests call `export_html` and `daily_svg` directly. They never call the legacy
   optional Chromium renderer or the analysis runner. Input is the existing frozen
-  `outputs/norway_forecast_decision_validation/20261103-01/analysis.json` and its
+  `outputs/norway_review/forecast-decision-validation_20261103-01/analysis.json` and its
   companions. Missing private inputs produce explicit skips, never invented reports.
   This historical analysis has its own methodology; regenerating its presentation
   does not adopt it as the current dashboard methodology.
-* Basis and EOD (`basis/extract.py`, `eod/extract.py`) currently emit JSON. There
-  is no active Basis/EOD Streamlit entry point or HTML generator to exercise.
+* Basis (`basis/extract.py`) emits matching JSON, interactive HTML and CSV tables.
+  `basis/report.py` renders both companions from that one calculation; focused
+  browser-free tests live in `basis/tests/test_report.py`. EOD emits JSON. There
+  is no active Basis/EOD Streamlit entry point.
   Scratch scripts and archived reports are not additional application entry points.
 
 ## Coverage and limits
@@ -75,9 +79,12 @@ Use this as the default first verification step for functional dashboard changes
 and static report changes. It exercises real application code in the existing
 sandbox with modest test-only complexity. Keep private-report skips visible, and
 retain the relevant calculation tests alongside it. This is not a complete visual
-acceptance gate: require separate real-browser review when the intended claim is
-about layout, responsive behavior or browser interactions. No AGENTS.md rules or
-shared verification policy are changed by this recommendation.
+acceptance gate. For material Streamlit layout, responsive behaviour or browser
+interactions, use the shared inspector selectively where appropriate. HTML report
+browser inspection requires an explicit user request; the user performs final
+visual review. Follow the authoritative
+[workspace visual design preferences](../../VISUAL_DESIGN_PREFERENCES.md) for the common
+verification policy.
 
 ## Local trial, 9 November 2026
 
@@ -87,16 +94,29 @@ the additional malformed-HTML case). The skip is WeasyPrint being absent; no PDF
 was generated. One existing Shooju import emits a datetime deprecation warning.
 The full repository suite and live provider reads were not run.
 
-Evidence is local at `outputs/browser_free_verification/20261109-01/`: `pytest.xml`,
-regenerated `report.html` with its companions, `report-chart.svg`,
-`production-plotly.json` and `production-traces.png`. The PNG was visually inspected:
-labels, dates, four series and their separation are readable. SVG geometry/content
-was checked programmatically, without a separate visual rendering. No actual
-browser layout, responsiveness, JavaScript interactions or pixel matching was
-verified. No browser or Streamlit server was launched.
+The final test receipt is retained at
+`outputs/verification/browser-free-verification_20261109-01-pytest.xml`. Reproducible
+report copies, chart previews and intermediate captures were removed during cleanup.
+The original analytical report and inputs remain in
+`outputs/norway_review/forecast-decision-validation_20261103-01/`; current checks
+regenerate presentation in isolated scratch. The original trial checked preview
+legibility and SVG geometry/content, without testing browser layout, responsiveness
+or JavaScript interactions. No browser or Streamlit server was launched.
 
 Git provenance: `feature/browser-free-verification`, based on `37d46ef` with the
 pre-existing dirty working tree and staged changes retained. Only `verification/`
 belongs to this task; the checks target the current working application, which
 itself includes pre-existing uncommitted source files. No upstream is configured
 for this feature branch and publication is not authorised, so nothing is pushed.
+
+## Final native Streamlit experiment, 9 November 2026
+
+The final experiment was **inconclusive for native browser feasibility**. Chrome
+was installed but never launched: AppTest warm-up failed at `norway/ui.py:112`
+with `AttributeError: 'NoneType' object has no attribute 'metric'`, before server
+readiness. Source files changed concurrently; no rerun was made. Two approvals
+were required (experiment and cleanup); this was not a permissions block. No
+populated screenshot or repeat capture was produced, and no reusable browser
+command was established. The existing
+[outcome and adjacent logs](../outputs/verification/final-native-streamlit_20261109-140627-491707-outcome.json)
+remain experiment evidence, not an operational Streamlit inspection method.

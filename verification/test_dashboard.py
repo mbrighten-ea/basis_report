@@ -6,6 +6,7 @@ import pytest
 
 from norway.tests.test_field_workflow import field_edit
 from norway.workbooks import digest
+from norway import ui
 
 
 def test_outputs_navigation_and_six_component_chart(dashboard):
@@ -14,23 +15,29 @@ def test_outputs_navigation_and_six_component_chart(dashboard):
     bundle = app.session_state['review_bundle']
     diagnostics = bundle['production']['diagnostics']
     metrics = {item.label: item.value for item in app.metric}
-    assert metrics['Workbook forecast'] == f"{diagnostics['forecast_mcm_d']:.3f} mcm/d"
+    assert metrics['Workbook forecast'] == f"{diagnostics['forecast_mcm_d']:.2f} mcm/d"
     assert metrics['Actual MTD'] == f"{diagnostics['actual_mtd_mcm_d']:.2f} mcm/d"
-    assert metrics['Current deviation'] == f"{diagnostics['actual_mtd_mcm_d'] - diagnostics['forecast_mcm_d']:.2f} mcm/d"
-    assert [item.value for item in app.metric if item.label == 'Required adjustment'] == ['Incomplete', 'Unavailable']
-    assert any('requirement incomplete' in item.value for item in app.warning)
+    assert metrics[ui.FIELD_SCENARIO_LABEL] == metrics['Workbook forecast']
+    assert metrics[ui.MAINTENANCE_OUTLOOK_LABEL]=='Unavailable'
+    assert any('Monthly adjustment unavailable' in item.value for item in app.warning)
     charts = [json.loads(item.proto.spec) for item in app.get('plotly_chart')]
     production = next(chart for chart in charts if any(t.get('name') == 'MTD average' for t in chart['data']))
     assert [t['name'] for t in production['data']] == [
         'Daily production', 'MTD average', 'Workbook forecast', 'Required remaining rate']
     assert production['data'][1]['y'][-1] == pytest.approx(diagnostics['actual_mtd_mcm_d'])
-    bridge = next(chart for chart in charts if chart['data'][0]['type'] == 'waterfall')
-    assert len(bridge['data'][0]['x']) == 6
+    bridge = next(chart for chart in charts if 'review_steps' in chart['layout'].get('meta', {}))
+    assert len(bridge['layout']['meta']['review_steps']) == 6
+    assert bridge['layout']['meta']['conditional_outlook_mcm_d'] is None
+    assert bridge['layout']['meta']['bridge_final_mcm_d'] is None
+    assert bridge['data'][0]['x'] == [0, 1, 2]
     for page, heading in [('fields', 'Fields'), ('maintenance', 'Maintenance'), ('flows', 'Flows'),
                           ('reviews', 'Reviews'), ('production', 'Production')]:
         app.switch_page(f'{page}_page.py').run()
         assert not app.exception, list(app.exception)
-        assert [item.value for item in app.header] == [heading]
+        if page == 'fields':
+            assert any(item.value=='**Fields**' for item in app.markdown)
+        else:
+            assert [item.value for item in app.header] == ([] if page == 'production' else [heading])
     assert {role: digest(path) for role, path in paths.items()} == originals
 
 

@@ -3,6 +3,7 @@ from dataclasses import asdict, dataclass, replace
 import math
 
 from .workbooks import cell
+from . import performance
 
 CONTROLS = ('K', 'S', 'AA', 'AG')
 OUTPUTS = {'DK_PL': 'L', 'UK': 'AS', 'FR_BE': 'AX', 'NL_DE': 'BC'}
@@ -112,6 +113,7 @@ def benchmark(book):
     return [validate_row(book, r) for r in rows]
 
 
+@performance.timed('flows.simulate')
 def simulate(book, row, changes=None, total=None):
     check = validate_row(book, row)
     if not check['verified']:

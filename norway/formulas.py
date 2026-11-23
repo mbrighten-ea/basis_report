@@ -13,6 +13,10 @@ class Unverified(ValueError):
     pass
 
 
+class ExcelNA(Unverified):
+    """A supported exact lookup has no match; distinct from unsupported logic."""
+
+
 @lru_cache(maxsize=8192)
 def tree(formula):
     tokens = [t for t in Tokenizer(formula).items if t.type != 'WHITE-SPACE']
@@ -121,9 +125,20 @@ def evaluate(node, resolve, sheet):
     run = lambda n: evaluate(n, resolve, sheet)
     if name == 'IF':
         return run(args[1] if run(args[0]) else args[2])
-    # Error recovery is deliberately not emulated: unsupported computations stay unverified.
+    # Only an explicit Excel #N/A is recoverable. Unsupported functions and
+    # missing model inputs remain unverified even inside IFERROR.
     if name in ('IFERROR', 'IFNA'):
-        return run(args[0])
+        try:
+            return run(args[0])
+        except ExcelNA:
+            return run(args[1])
+    if name == 'INDEX' and args[0][0] == 'reference':
+        sn, rows = addresses(args[0][1], sheet)
+        row = int(run(args[1]))
+        column = int(run(args[2])) if len(args) > 2 else 1
+        if row < 1 or column < 1:
+            raise Unverified('INDEX requires positive row and column')
+        return resolve(sn, rows[row - 1][column - 1])
     if name not in {'SUM', 'MIN', 'MAX', 'AVERAGE', 'AND', 'OR', 'INDEX', 'MATCH', 'YEAR', 'MONTH', 'DAY', 'EDATE', 'EOMONTH'}:
         raise Unverified(f'Unsupported function {name}')
     values = [run(a) for a in args]
@@ -138,7 +153,10 @@ def evaluate(node, resolve, sheet):
     if name == 'MATCH':
         if len(values) != 3 or values[2] != 0:
             raise Unverified('Only exact MATCH supported')
-        return flatten(values[1]).index(values[0]) + 1
+        try:
+            return flatten(values[1]).index(values[0]) + 1
+        except ValueError as exc:
+            raise ExcelNA('Exact MATCH value absent from the workbook lookup') from exc
     if name == 'INDEX':
         grid, row = values[:2]
         column = int(values[2]) if len(values) > 2 else 1

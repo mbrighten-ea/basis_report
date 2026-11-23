@@ -17,7 +17,7 @@ SECTIONS = [
     '4. Exact balance is an implementation choice, not forecast skill',
     'For analyst approval', 'Evidence that would change the decision',
 ]
-REFERENCE = ROOT / 'outputs/norway_forecast_decision_validation/20261103-01'
+REFERENCE = ROOT / 'outputs/norway_review/forecast-decision-validation_20261103-01'
 
 
 @pytest.fixture

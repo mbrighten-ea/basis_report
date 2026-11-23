@@ -1,5 +1,6 @@
 """Shared CLI/UI orchestration and compact ChatGPT handoff."""
 import calendar
+import json
 from datetime import date, datetime, timezone
 from pathlib import Path
 import re
@@ -7,8 +8,8 @@ import subprocess
 import uuid
 
 from . import ENGINE_VERSION, VERSION
-from . import flows, history, production, sources
-from .workbooks import ROOT, cell, digest, month_row, now, opened, state_path, write_json
+from . import flows, forecast as conditional, history, maintenance, maintenance_forecast, production, profiles, sources
+from .workbooks import ROOT, cell, digest, month_row, now, opened, review_path, state_path, write_json
 
 
 def daily_observations(book, month, as_of):
@@ -24,17 +25,25 @@ def daily_observations(book, month, as_of):
             continue  # Exclude Start/End header dates; a daily row has a raw total.
         values = {key: cell(book, 'Tracking', f'{column}{row}') for key, column in
                   [('UK', 'M'), ('FR_BE', 'N'), ('NL_DE', 'O'), ('DK_PL', 'P')]}
-        if all(production.numeric(v) for v in values.values()):
-            groups = {'UK': ['H', 'I', 'J'], 'FR_BE': ['D', 'E'], 'NL_DE': ['F', 'G'], 'DK_PL': ['K']}
-            independent = {}
-            for key, columns in groups.items():
-                raw = [cell(book, 'Tracking', f'{col}{row}') for col in columns]
-                if not all(production.numeric(v) for v in raw):
-                    raise ValueError(f'Daily raw inputs missing: {dt} {key}')
-                independent[key] = sum(raw)
-                if abs(independent[key] - values[key]) > 1e-8:
-                    raise ValueError(f'Daily aggregate cache mismatch: {dt} {key}; refresh workbook')
-            records.append({'date': dt, **independent, 'total': sum(independent.values())})
+        groups = {'UK': ['H', 'I', 'J'], 'FR_BE': ['D', 'E'], 'NL_DE': ['F', 'G'], 'DK_PL': ['K']}
+        independent = {}
+        for key, columns in groups.items():
+            raw = [cell(book, 'Tracking', f'{col}{row}') for col in columns]
+            if not all(production.numeric(v) for v in raw):
+                break  # Incomplete day is not an observation, even if a SUM cache exists.
+            # Subtotal formulas may not extend to the latest raw-data row. A
+            # blank derived cache does not make its complete source values missing.
+            cached = values[key]
+            if cached is not None and not production.numeric(cached):
+                break
+            independent[key] = sum(raw)
+            if cached is not None and abs(independent[key] - cached) > 1e-8:
+                raise ValueError(f'Daily aggregate cache mismatch: {dt} {key}; refresh workbook')
+        if len(independent) == len(groups):
+            total = sum(independent.values())
+            if abs(total-cell(book,'Tracking',f'C{row}')) > 1e-8:
+                raise ValueError(f'Daily raw total mismatch: {dt}; refresh workbook')
+            records.append({'date': dt, **independent, 'total': total})
     records.sort(key=lambda r: r['date'])
     if len(records) != len({r['date'] for r in records}):
         raise ValueError('Duplicate daily observation dates')
@@ -42,7 +51,7 @@ def daily_observations(book, month, as_of):
 
 
 def code_version():
-    files = [*Path(__file__).parent.glob('*.py'), ROOT / 'norway_dashboard.py', ROOT / 'extract_basis.py', ROOT / 'extract_eod.py']
+    files = [*Path(__file__).parent.glob('*.py'), ROOT / 'basis/extract.py', ROOT / 'eod/extract.py', ROOT / 'report_outputs.py']
     file_hashes = {p.relative_to(ROOT).as_posix(): digest(p) for p in files if p.is_file()}
     try:
         git = 'C:/Users/martell.brighten/AppData/Local/Programs/Git/cmd/git.exe'
@@ -54,27 +63,16 @@ def code_version():
         return {'commit': None, 'package': VERSION, 'working_tree_dirty': None, 'files_sha256': file_hashes}
 
 
-def maintenance(book, row, month):
-    # Monthly maintenance is already embedded in the forecast. Never add it again.
-    rows = []
-    sn = 'maintenance'
-    try:
-        r = month_row(book, sn, 'A', month)
-        for i in range(2, 27):
-            from openpyxl.utils import get_column_letter
-            column = get_column_letter(i)
-            name, value = cell(book, sn, column + '26'), cell(book, sn, f'{column}{r}')
-            if name and production.numeric(value):
-                rows.append({'asset': name, 'monthly_mean_mcm_d': value, 'cell': f'{sn}!{column}{r}',
-                             'classification': 'model maintenance assumption; planned/unplanned attribution unverified'})
-    except ValueError:
-        pass
-    return {'embedded_monthly_assumptions': rows, 'additional_maintenance_applied_mcm_d': 0,
-            'remaining_month_schedule': None, 'historical_unplanned_expectation': None,
-            'historical_vintage_coverage': 'unavailable before immutable local registrations began',
-            'warnings': ['Embedded maintenance is not incremental lost supply.',
-                         'No credible daily remaining-month additions without event disclosure vintages.',
-                         'Historical planned and unplanned outages cannot be separated from these caches; no backtest claim.']}
+def flow_constraints(book, row, maintenance_evidence):
+    """Expose the already maintenance-adjusted workbook limits, without deducting twice."""
+    return {'destination_limits': [{'destination': key, 'cell': f'Forecasts!{column}{row}',
+                'formula': cell(book, 'Forecasts', f'{column}{row}', True),
+                'cached_mcm_d': cell(book, 'Forecasts', f'{column}{row}'),
+                'meaning': 'Workbook maintenance-adjusted capacity boundary; upstream capacity/maintenance sources remain cached'}
+                for key, column in [('DK_PL', 'J'), ('UK', 'R'), ('FR_BE', 'Z'), ('NL_DE', 'AF')]],
+            'upstream_profiles': [s for s in maintenance_evidence['daily_model_profiles'] if 'upstream_maintenance_' in s['sid']],
+            'events': (maintenance_evidence['events'].get('data') or {}).get('events', []),
+            'mapping_status': 'Shared Norwegian processing/routes constrain supply; event-to-destination capacity mapping unverified. No additional destination deduction applied.'}
 
 
 def validate(books, month):
@@ -121,11 +119,16 @@ def validate(books, month):
             'published_production_consistency': 'unverified in workbook-only mode'}
 
 
-def analyse(state, month, as_of=None, registration=None, live=False, force=False, threshold=None):
-    date.fromisoformat(month + '-01')
-    as_of = as_of or date.today().isoformat()
-    date.fromisoformat(as_of)
+def analyse(state, month=None, as_of=None, registration=None, live=False, force=False, forecast_inputs=None):
+    with sources.read_policy(live):
+        return _analyse(state, month, as_of, registration, live, force, forecast_inputs)
+
+
+def _analyse(state, month, as_of=None, registration=None, live=False, force=False, forecast_inputs=None):
+    invalidation = {'policy':'Historical records retained; retired recommendation calculations are never rerun'}
     with opened(state, registration) as (record, books):
+        from . import reporting
+        month, as_of, reporting_context = reporting.select(books,month,as_of)
         validation = validate(books, month)
         pr, fr = validation['production_row'], validation['flows_row']
         p, f = books['production'], books['flows']
@@ -134,28 +137,84 @@ def analyse(state, month, as_of=None, registration=None, live=False, force=False
             raise ValueError('No complete cached daily Tracking observations for this reporting month/as-of')
         actual = sum(r['total'] for r in daily) / len(daily)
         forecast = cell(p, production.SHEET, f'HN{pr}')
-        policy = history.approved_policy(state)
-        if threshold is not None:
-            if not production.numeric(threshold) or threshold <= 0:
-                raise ValueError('Provisional threshold must be finite and positive')
-            policy = {**policy, 'threshold': threshold, 'approved': False, 'reason': 'One-run provisional CLI override'}
-        diagnostics = production.diagnostics(forecast, actual, month, [r['date'] for r in daily],
-                                            policy['threshold'], policy['residual_range'])
-        diagnostics['policy'].update(approved=policy['approved'], approval_record=policy)
+        diagnostics = production.diagnostics(forecast, actual, month, [r['date'] for r in daily])
+        diagnostics['review_as_of'] = as_of
         hp = cell(p, production.SHEET, f'HP{pr}')
         diagnostics['workbook_hp_cache_mcm_d'] = hp
         diagnostics['hp_matches_reconstructed_mtd'] = production.numeric(hp) and abs(hp - actual) <= 1e-8
+        from . import mtd_reconciliation
+        mtd_check=mtd_reconciliation.assess(books,month,as_of,daily,
+            mtd_reconciliation.saved_capture(state,{k:v['sha256'] for k,v in record['sources'].items()},month))
+        mtd_check['tracking_actuals']=mtd_reconciliation.tracking_assessment(daily)
         fields = production.registry(p, pr)
-        candidates = [{'kind': 'no-change', **diagnostics['no_change']}]
-        # Review existing assumptions first; never manufacture field flexibility to close a total gap.
-        eligible = [r for r in fields if 'sensitivity_mcm_d_per_unit' in r and r['manual_component_mcm_d'] != 0]
-        eligible.sort(key=lambda r: (not r['affects_gassco'], abs(r['manual_component_mcm_d']), r['field']))
-        for entry in eligible[:4]:
-            scenario = production.simulate(p, pr, entry['column'], 0)
-            scenario.update(field=entry['field'], reason='Investigate removal of an existing explicit manual assumption',
-                            rank_basis='supported arithmetic; existing assumption; smaller intervention first',
-                            confidence='investigation only; no commercial or operational recommendation')
-            candidates.append(scenario)
+        # Consult saved exact-cutoff evidence offline; only explicit live actions
+        # can invoke loaders. Date changes must not discard the source history.
+        maintenance_evidence = maintenance.analyse(state, p, pr, month, as_of, True, force)
+        from . import maintenance_loading
+        maintenance_evidence['operating_history']=maintenance_loading.operating_history(state,month,as_of)
+        monthly_sources = profiles.monthly_source_index(p)
+        for field in fields:
+            field['profile_diagnostics'] = profiles.inspect(p, pr, field, as_of, source_index=monthly_sources)
+            field['operational_evidence'] = maintenance.field_events(maintenance_evidence, field['field'], diagnostics['data_as_of'])
+            trace = field['profile_diagnostics']['forecast_profile']
+            if trace:
+                trace['forward_event_evidence'] = field['operational_evidence']
+        daily_production = [{'date': r['date'], 'actual_mcm_d': r['total']} for r in daily]
+        expectation = conditional.month_end(diagnostics, daily_production, forecast_inputs)
+        maintenance_evidence['remaining_assessment'] = maintenance.remaining_assessment(maintenance_evidence, diagnostics)
+        maintenance_evidence['forecast_history'] = maintenance.historical_forecast_data(state, month, as_of,
+            diagnostics['remaining_days'], force) if diagnostics['remaining_days'] else {'samples':[], 'missing':[],
+                'limitation':'Explicit external refresh required for seasonal event history; no navigation-triggered reads'}
+        maintenance_evidence['aggregate_delivery_study'] = maintenance.aggregate_delivery_study(state,
+            maintenance_evidence['forecast_history']['samples'],month,force)
+        from . import flow_evidence
+        maintenance_evidence['individual_delivery_study']=flow_evidence.audit(state,f,month,as_of,force)
+        maintenance_evidence['delivery_event_study']=flow_evidence.event_study(state,f,
+            maintenance_evidence['forecast_history']['samples'],force)
+        historical_observations = []
+        for year in range(int(month[:4]) - 5, int(month[:4])):
+            period = f'{year}-{month[5:7]}'
+            try:
+                actuals = daily_observations(f, period, period + '-31')
+                historical_observations.append({'year': year, 'daily_observation_count': len(actuals)})
+            except ValueError as exc:
+                historical_observations.append({'year': year, 'daily_observation_count': 0, 'reason': str(exc)})
+        maintenance_evidence['production_impact_assessment'] = maintenance.production_impact_assessment(
+            state, maintenance_evidence, historical_observations, month, as_of, True, force)
+        from . import site_impacts
+        site_capture=site_impacts.capture(state,month,as_of+'T23:59:59',
+            (maintenance_evidence['events'].get('data') or {}).get('events',[]),force)
+        maintenance_evidence['site_impact']=site_impacts.assess(site_capture,maintenance_evidence,diagnostics,
+            maintenance_evidence['production_impact_assessment'].get('site_operating_evidence',[]))
+        from . import workbook_calendar
+        maintenance_evidence['workbook_calendar'] = workbook_calendar.reconstruct(p, pr, maintenance_evidence, forecast)
+        selected_forecast=maintenance_forecast.assessment(maintenance_evidence,diagnostics)
+        standard=conditional.standard_maintenance(maintenance_evidence,diagnostics,selected_forecast['new_unplanned'],
+            operating_assumptions=forecast_inputs)
+        reconciliation=conditional.monthly_review(diagnostics,daily_production,forecast_inputs or {},
+            selected_forecast['new_unplanned'],standard['controls'],site_impact=maintenance_evidence['site_impact'],
+            workbook_calendar=maintenance_evidence['workbook_calendar'])
+        maintenance_evidence['production_rates']=reconciliation['maintenance_impact_summary']
+        expectation=reconciliation['scenario_outlook']
+        maintenance_evidence['selected_forecast']=selected_forecast
+        maintenance_evidence['review_context'] = {'registration_id':record['id'], 'month':month,'as_of':as_of,
+            'remaining_days':diagnostics['remaining_days'], 'forecast_version':maintenance_forecast.VERSION,
+            'history_sample_count':len(maintenance_evidence['forecast_history']['samples']),
+            'missing_historical_samples':len(maintenance_evidence['forecast_history'].get('missing',[])),
+            'source_access':'explicit read-only refresh' if live else 'frozen exact-cutoff cache replay only',
+            'known_schedule_available':production.numeric(maintenance_evidence['remaining_scheduled_mean_mcm_d']),
+            'event_catalogue_available':maintenance_evidence['events']['available'],
+            'workbook_forecast_vintage_reconstructed':False,
+            'limitation':'Source @asof evidence can be replayed where saved. Observation overrides do not reconstruct historical workbook forecasts. Missing cutoff evidence requires an explicit read-only update.'}
+        maintenance_evidence['selected_scenario']={'as_of':as_of,'selection_mode':'standard',
+            'standard':standard,'analyst_overrides':{},'controls':standard['controls'],
+            'operating_assumptions':forecast_inputs or {},'production_loss_assumption':reconciliation['maintenance_production_assumption'],
+            'production_outlook':expectation}
+        candidates = [{'kind':'no-change','candidate_coverage':{}}]
+        for field in fields:
+            field['maintenance'] = next((m for m in maintenance_evidence['field_maintenance'] if m['column'] == field['column']), None)
+            field['eligibility'] = ('Conditional arithmetic only; operational headroom requires evidence'
+                                    if field['eligible_for_sensitivity'] else 'No supported additive forecast driver')
         baseline = flows.simulate(f, fr)
         observed = {key: sum(r[key] for r in daily) / len(daily) for key in flows.OUTPUTS}
         scenarios = []
@@ -192,16 +251,17 @@ def analyse(state, month, as_of=None, registration=None, live=False, force=False
                         entry.update(metadata_validation='exact catalogue identity found; stage semantics require workbook mapping',
                                      metadata=meta, frequency=meta.get('frequency'), units=meta.get('unit'),
                                      lifecycle=meta.get('lifecycle_stage'), metadata_as_of=catalog['data']['as_of'])
-        warnings = validation['warnings'] + ['Workbook caches may be stale; source retrieval vintages are unknown.',
-                   'Operational/regulatory limits and commercial route preferences are not verified.',
-                   'Historical unplanned-maintenance expectation unavailable; no hindsight backtest performed.']
+        warnings = validation['warnings'] + ['Operational/regulatory limits and commercial route preferences are not verified.',
+                   'Aggregate maintenance revisions are not production-loss or unplanned-outage forecasts.']
+        warnings += maintenance_evidence['warnings']
         if diagnostics['data_as_of'] < as_of:
             warnings.append('Daily data end before the requested as-of date')
-        if not diagnostics['hp_matches_reconstructed_mtd']:
-            warnings.append('Production HP cache differs from the selected daily MTD coverage')
+        if mtd_check['notice']:
+            warnings.append(mtd_check['notice'])
         warnings += [role + ': ' + status for role, status in record['original_file_status'].items()
                      if status != 'unchanged since registration']
-        bundle = {'schema_version': '1.0', 'run_id': str(uuid.uuid4()), 'reporting_month': month,
+        bundle = {'schema_version': '1.3', 'workflow_version':reporting.VERSION,
+                  'reporting_context':reporting_context, 'run_id': str(uuid.uuid4()), 'reporting_month': month,
                   'data_as_of': diagnostics['data_as_of'], 'requested_as_of': as_of, 'generated_at': now(),
                   'registration_id': record['id'], 'sources': {k: {a: v for a, v in s.items() if a != 'original_path'}
                                                              for k, s in record['sources'].items()},
@@ -213,29 +273,71 @@ def analyse(state, month, as_of=None, registration=None, live=False, force=False
                        'daily_effective_as_of': diagnostics['data_as_of'], 'ingested_at': record['registered_at'],
                        'published_production': publication},
                   'validation': validation, 'warnings': warnings,
-                  'production': {'diagnostics': diagnostics, 'field_registry': fields, 'candidates': candidates,
+                  'production': {'diagnostics': diagnostics, 'mtd_reconciliation':mtd_check, 'field_registry': fields, 'candidates': candidates,
+                                 'candidate_coverage': candidates[0]['candidate_coverage'],
+                                 'candidate_selection': {},
+                                 'operating_assumptions':forecast_inputs or {},
+                                 'conditional_forecast': expectation,
                                  'daily_comparison': [{'date': r['date'], 'actual_mcm_d': r['total']} for r in daily]},
-                  'maintenance': maintenance(p, pr, month),
-                  'flows': {'baseline': baseline, 'observed_mtd_mcm_d': observed, 'scenarios': scenarios},
+                  'maintenance': maintenance_evidence,
+                  'flows': {'baseline': baseline, 'observed_mtd_mcm_d': observed, 'scenarios': scenarios,
+                            'maintenance_constraints': flow_constraints(f, fr, maintenance_evidence)},
                   'prices': prices, 'commercial_constraints': ['Transport tariffs, booked capacity, contracts and nominations unavailable'],
                   'previous_decisions': history.history(state)[-50:],
                   'saved_proposals': history.proposals(state)[-30:],
+                  'superseded_policy': invalidation,
                   'safety': {'source_hashes_checked': True, 'workbook_writes': False, 'shooju_writes': False,
                              'all_changes_scenario_only': True}}
-    return bundle
+    from . import review_methods,field_scenarios
+    bundle=review_methods.activate(bundle,books)
+    package=field_scenarios.recommended_package(bundle,books,expectation)
+    return {**bundle,'production':{**bundle['production'],'recommended_package':package},
+        'forecast_discrepancy_bridge':{k:v for k,v in reconciliation.items()
+            if k not in ('baseline_outlook','scenario_outlook','central_outlook')}}
 
 
-def export(state, bundle):
+def compact_bundle(bundle):
+    """One authoritative evidence object; historical records remain as stored."""
+    from .review_methods import exportable
+    return exportable(bundle)
+
+
+def export(state, bundle, diagnostics=False):
     # Same repository outputs convention, scoped to the review's chosen state and run.
-    identifier = str(uuid.UUID(bundle['run_id']))
-    path = state_path(state) / 'exports' / identifier / 'review_bundle.json'
-    write_json(path, bundle)
+    from report_outputs import dated_path
+    from .review_methods import exportable
+    bundle=exportable(bundle)
+    folder = review_path(state)
+    month = bundle['reporting_month']
+    date.fromisoformat(month + '-01')
+    # Direct backend callers get the same permanent record as CLI/UI callers.
+    with history.database(state) as db:
+        db.execute('INSERT OR IGNORE INTO runs VALUES(?,?,?)',
+                   (bundle['run_id'], bundle.get('generated_at', now()), history.encode(bundle)))
+    # Validate the full run before projection so invalid evidence cannot be hidden.
+    json.dumps(bundle, allow_nan=False)
+    prefix = 'norway-diagnostics-' if diagnostics else 'norway-'
+    previous = list(folder.glob(f'{prefix}{month}_*.json'))
+    path = dated_path(folder, prefix + month)
+    write_json(path, bundle if diagnostics else compact_bundle(bundle))
+    # The immutable run remains in SQLite; the visible folder keeps one current handoff per month.
+    for old in previous:
+        if old.resolve().parent != folder or old.is_symlink():
+            raise ValueError('Refusing export cleanup outside the review folder')
+        old.unlink()
     return path
 
 
 def verify(state, identifier, registration=None):
     proposed, run = history.proposal(state, identifier)
-    if not proposed.get('predicted_cells') or not proposed.get('changes'):
+    if proposed.get('kind') == 'imported' and proposed.get('input_validation', {}).get('verified'):
+        proposed = {**proposed, 'kind': proposed.get('scenario_kind')}
+    if proposed.get('kind') == 'production':
+        from .policy import VERSION as POLICY_VERSION
+        if proposed.get('policy_version') != POLICY_VERSION:
+            raise ValueError('Production proposal relied on superseded policy; recalculate before verification')
+    net_scenario=proposed.get('kind')=='production' and proposed.get('scenario_accounting')=='net-field-output-v1' and bool(proposed.get('net_field_overrides'))
+    if not proposed.get('predicted_cells') or not (proposed.get('changes') or net_scenario):
         raise ValueError('Proposal has no verified numerical path to compare')
     if proposed['kind'] not in ('production', 'flows'):
         raise ValueError('Imported suggestions must be recalculated locally before verification')
@@ -262,4 +364,4 @@ def verify(state, identifier, registration=None):
             mismatches.append({'reason': 'Refreshed baseline arithmetic does not reconcile'})
         return {'proposal_id': identifier, 'registration_id': record['id'], 'matches': not mismatches,
                 'mismatches': mismatches, 'checked_at': now(), 'source_sha256': record['sources'][role]['sha256'],
-                'publication_verified': False, 'scope': 'manual driver and predicted cells; upstream caches remain conditional'}
+                'publication_verified': False, 'scope': 'net field outputs and exact aggregate; analyst input implementation unverified' if net_scenario else 'manual driver and predicted cells; upstream caches remain conditional'}

@@ -2,7 +2,7 @@
 from pathlib import Path
 from contextvars import ContextVar
 import socket
-from tempfile import TemporaryDirectory
+from report_outputs import temporary_directory
 
 import pytest
 from streamlit.testing.v1 import AppTest
@@ -69,7 +69,7 @@ def dashboard(tmp_path, monkeypatch):
     monkeypatch.setattr('norway.production_actuals.NATIONAL_SOURCE', None)
     # The application deliberately restricts review stores to outputs/. Keep
     # that safety boundary intact rather than patching its path validator.
-    with TemporaryDirectory(dir=ROOT / 'outputs', prefix='browser-free-test-') as state:
+    with temporary_directory('verification') as state:
         monkeypatch.setattr('norway.workbooks.DEFAULT_STATE', Path(state))
         app = AppTest.from_file(str(ROOT / 'norway/dashboard.py'), default_timeout=30)
         app.run()

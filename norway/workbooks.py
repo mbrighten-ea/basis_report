@@ -6,8 +6,10 @@ import json
 from pathlib import Path
 import posixpath
 import re
-from zipfile import ZipFile
+import streamlit as st
+from zipfile import BadZipFile, ZipFile
 from xml.etree import ElementTree as ET
+from . import performance
 
 from openpyxl.formula.translate import Translator
 from openpyxl.styles.numbers import BUILTIN_FORMATS, is_date_format
@@ -23,6 +25,7 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+@performance.timed('workbook.fingerprint')
 def digest(path):
     with Path(path).open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -40,15 +43,42 @@ def unchanged(paths):
 
 
 def write_json(path, value):
+    encoded = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('x', encoding='utf-8') as stream:
-        json.dump(value, stream, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+        stream.write(encoded)
 
 
-def state_path(value=DEFAULT_STATE):
+@st.cache_data(show_spinner=False, max_entries=2)
+@performance.timed('workbook.parsed_json')
+def parsed_book(path, signature):
+    """Immutable hash-named parse; cache_data gives each caller its own copy."""
+    return json.loads(Path(path).read_text(encoding='utf-8'))
+
+
+def read_parsed(path):
+    stat = path.stat()
+    return parsed_book(str(path), (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+
+
+def workbook_last_saved(path):
+    """Read the optional embedded save time from the immutable workbook."""
+    try:
+        with ZipFile(path) as workbook:
+            core = ET.fromstring(workbook.read('docProps/core.xml'))
+        modified = core.findtext('{http://purl.org/dc/terms/}modified')
+        return datetime.fromisoformat(modified).isoformat() if modified else None
+    except (OSError, BadZipFile, KeyError, ET.ParseError, ValueError):
+        return None
+
+
+def review_path(value=DEFAULT_STATE):
     path = Path(value).resolve()
-    if not path.is_relative_to((ROOT / 'outputs').resolve()):
+    if path.name == '.state':
+        path = path.parent
+    outputs = (ROOT / 'outputs').resolve()
+    if path == outputs or not path.is_relative_to(outputs):
         raise ValueError('Review state must be inside this repository outputs directory')
     path.mkdir(parents=True, exist_ok=True)
     private_ignore = path / '.gitignore'
@@ -58,6 +88,24 @@ def state_path(value=DEFAULT_STATE):
     return path
 
 
+def state_path(value=DEFAULT_STATE):
+    """Keep persistent audit/cache machinery behind one internal directory."""
+    root = review_path(value)
+    internal = root / '.state'
+    internal.mkdir(exist_ok=True)
+    # One-time migration of known internal paths only; never merge or discard audit state.
+    for name in ('snapshots', 'parsed', 'registrations', 'source_cache', 'review.sqlite'):
+        source, target = root / name, internal / name
+        if source.exists():
+            if source.resolve().parent != root or not target.resolve().is_relative_to(internal):
+                raise ValueError('Internal state migration path escapes review directory')
+            if target.exists():
+                raise ValueError(f'Both old and new review state exist for {name}; preserve and reconcile them first')
+            source.rename(target)
+    return internal
+
+
+@performance.timed('workbook.parse')
 def parse(path):
     sheets = {}
     with ZipFile(path) as z:
@@ -133,9 +181,9 @@ def month_row(book, sheet, column, month):
     return matches[0]
 
 
-def ingest(production, flows, state=DEFAULT_STATE, force=False):
+def ingest(production, flows, state=DEFAULT_STATE, force=False, *, validator=None):
     state = state_path(state)
-    sources = {}
+    sources, books = {}, {}
     with unchanged([production, flows]) as hashes:
         for role, path in [('production', Path(production)), ('flows', Path(flows))]:
             sha = hashes[str(path)]
@@ -143,9 +191,23 @@ def ingest(production, flows, state=DEFAULT_STATE, force=False):
             parsed = state / 'parsed' / f'{sha}-{PARSER_VERSION}.json'
             snapshot.parent.mkdir(parents=True, exist_ok=True)
             if not snapshot.exists():
-                with snapshot.open('xb') as out, path.open('rb') as inp:
-                    import shutil
-                    shutil.copyfileobj(inp, out)
+                import shutil
+                import tempfile
+                with tempfile.NamedTemporaryFile(dir=snapshot.parent, suffix='.tmp', delete=False) as out:
+                    temporary = Path(out.name)
+                    try:
+                        with path.open('rb') as inp:
+                            shutil.copyfileobj(inp, out)
+                    except BaseException:
+                        out.close()
+                        temporary.unlink(missing_ok=True)
+                        raise
+                try:
+                    if digest(temporary) != sha:
+                        raise ValueError(f'Source changed while copying: {path.name}')
+                    temporary.replace(snapshot)
+                finally:
+                    temporary.unlink(missing_ok=True)
             if digest(snapshot) != sha:
                 raise ValueError('Snapshot hash mismatch')
             if force or not parsed.exists():
@@ -154,8 +216,12 @@ def ingest(production, flows, state=DEFAULT_STATE, force=False):
                     write_json(parsed, data)
                 elif json.loads(parsed.read_text(encoding='utf-8')) != data:
                     raise ValueError('Parser changed without a version increment')
+            if validator is not None:
+                books[role] = read_parsed(parsed)
             sources[role] = {'name': path.name, 'sha256': sha, 'original_path': str(path.resolve()),
                              'registered_at': now(), 'source_vintage': None}
+    if validator is not None:
+        validator(books)
     record = {'schema_version': '1.0', 'id': hashlib.sha256((sources['production']['sha256'] +
               sources['flows']['sha256']).encode()).hexdigest(), 'sources': sources, 'registered_at': now()}
     folder = state / 'registrations'
@@ -177,16 +243,21 @@ def opened(state=DEFAULT_STATE, registration=None):
         raise ValueError('Invalid registration ID')
     record = json.loads((state / 'registrations' / (registration + '.json')).read_text(encoding='utf-8'))
     paths = [state / 'snapshots' / (s['sha256'] + '.xlsx') for s in record['sources'].values()]
-    originals = [Path(s['original_path']) for s in record['sources'].values() if Path(s['original_path']).is_file()]
-    with unchanged(paths + originals) as hashes:
+    # Rendering a verified snapshot must survive originals being replaced mid-copy.
+    # Only immutable snapshots are calculation inputs here.
+    with unchanged(paths) as hashes:
         books = {}
         for role, source in record['sources'].items():
             snap = state / 'snapshots' / (source['sha256'] + '.xlsx')
             if hashes[str(snap)] != source['sha256']:
                 raise ValueError('Immutable snapshot changed')
-            books[role] = json.loads((state / 'parsed' / f"{source['sha256']}-{PARSER_VERSION}.json").read_text(encoding='utf-8'))
-        record['original_file_status'] = {role: ('unchanged since registration' if Path(s['original_path']).is_file()
-            and hashes.get(str(Path(s['original_path']))) == s['sha256'] else
-            'original absent or changed; register refreshed files before reviewing current results')
-            for role, s in record['sources'].items()}
+            books[role] = read_parsed(state / 'parsed' / f"{source['sha256']}-{PARSER_VERSION}.json")
+        record['original_file_status'] = {}
+        for role, source in record['sources'].items():
+            try:
+                matches = digest(source['original_path']) == source['sha256']
+            except OSError:
+                matches = False
+            record['original_file_status'][role] = ('unchanged since registration' if matches else
+                'original absent or changed; displaying immutable snapshot')
         yield record, books

@@ -1,0 +1,266 @@
+{
+  "version": "field-knowledge-1",
+  "source_snapshot": "4a90b6e0a511e6cba6ddc1bfe263c4edbd29e31bff974319959b14d93e956d33",
+  "facts": [
+    {
+      "id": "EXT01",
+      "fields": [
+        "AASTA HANSTEEN"
+      ],
+      "published_at": "2026-02-20",
+      "effective_from": "2024-01-01",
+      "confidence": "dated regulator description",
+      "source": "https://factpages.sodir.no/en/field/pageview/producing/23395946",
+      "text": "Plateau ended in 2024; low-pressure production has started. An undated partner page still says plateau; retain the disagreement.",
+      "regime_from": "2024-01",
+      "invalidated_by": "Dated new wells/compression or scope evidence; recompute operating behaviour from current observations.",
+      "findings": [
+        "N-008"
+      ]
+    },
+    {
+      "id": "EXT03",
+      "fields": [
+        "SKARV SATELLITE PROJECT (IDUN NORD, ALVE NORD, ORN)"
+      ],
+      "members": [
+        "IDUN NORD",
+        "ALVE NORD",
+        "ORN"
+      ],
+      "published_at": "2026-08-26",
+      "effective_from": "2026-08-26",
+      "commissioned": "2026-08-26",
+      "host": "SKARV",
+      "confidence": "operator announcement",
+      "source": "https://akerbp.com/en/borsmelding/aker-bp-has-started-production-from-the-skarv-satellites-2/",
+      "text": "Skarv satellites started production. Licence gas and Skarv host throughput are separate scopes; no gas rate follows from resources.",
+      "invalidated_by": "Revised group membership or source definition; physical host capacity remains unverified.",
+      "findings": [
+        "N-003",
+        "N-004"
+      ]
+    },
+    {
+      "id": "EXT04",
+      "fields": [
+        "SYMRA"
+      ],
+      "published_at": "2026-04-07",
+      "effective_from": "2026-04-07",
+      "commissioned": "2026-04-07",
+      "host": "IVAR AASEN / EDVARD GRIEG",
+      "confidence": "operator announcement; regulator differs slightly on startup day",
+      "source": "https://akerbp.com/en/borsmelding/symra-on-stream-2/",
+      "text": "On stream in spring 2026, materially earlier than the audited 2027 model parameter. First oil does not establish a gas rate.",
+      "invalidated_by": "Revised source scope or commissioning evidence.",
+      "findings": [
+        "N-003",
+        "N-005"
+      ]
+    },
+    {
+      "id": "EXT05",
+      "fields": [
+        "EIRIN",
+        "GINA KROG"
+      ],
+      "published_at": "2026-05-05",
+      "effective_from": "2026-05-05",
+      "confidence": "operator announcement",
+      "source": "https://www.equinor.com/news/20260505-eirin-field-production",
+      "text": "Eirin exports via Gina Krog and Sleipner. Gina Krog licence gas must not be equated with host throughput.",
+      "comparison_scope_unresolved": true,
+      "invalidated_by": "Explicit helper/source licence and host throughput reconciliation.",
+      "findings": [
+        "N-005",
+        "N-006"
+      ]
+    },
+    {
+      "id": "EXT05-start",
+      "fields": [
+        "EIRIN"
+      ],
+      "published_at": "2026-05-05",
+      "effective_from": "2026-05-05",
+      "commissioned": "2026-05-05",
+      "confidence": "operator announcement",
+      "source": "https://www.equinor.com/news/20260505-eirin-field-production",
+      "text": "The audited November 2025 model start predates announced production.",
+      "invalidated_by": "More precise dated commissioning or formula update.",
+      "findings": [
+        "N-005"
+      ]
+    },
+    {
+      "id": "EXT06",
+      "fields": [
+        "HALTEN ØST"
+      ],
+      "published_at": "2025-03-14",
+      "effective_from": "2025-03-14",
+      "commissioned": "2025-03-14",
+      "shared_assets": [
+        "Åsgard B",
+        "Kårstø"
+      ],
+      "confidence": "operator announcement",
+      "source": "https://www.equinor.com/news/20250314-gas-to-europe-from-halten-east",
+      "text": "Young development uses shared Åsgard B and Kårstø infrastructure. No current headroom or gas rate established.",
+      "invalidated_by": "Changed infrastructure or verified current throughput/headroom.",
+      "findings": [
+        "N-009"
+      ]
+    },
+    {
+      "id": "EXT07",
+      "fields": [
+        "HEIDRUN"
+      ],
+      "published_at": "2026-09-08",
+      "effective_from": "2026-09-04",
+      "confidence": "regulator investigation",
+      "source": "https://www.havtil.no/en/explore-technical-subjects2/technical-competence/news/2026/havtil-investigates-gas-leak-on-heidrun-a/",
+      "text": "September shutdown during turnaround preparation; does not establish October restart or loss magnitude.",
+      "invalidated_by": "Dated restart/schedule evidence; no automatic October loss inferred.",
+      "findings": [
+        "N-009"
+      ]
+    },
+    {
+      "id": "EXT08",
+      "fields": [
+        "FRAM"
+      ],
+      "published_at": "2026-10-29",
+      "effective_from": "2026-10-29",
+      "shared_assets": [
+        "Troll C",
+        "Kollsnes"
+      ],
+      "confidence": "regulator description retrieved on this date",
+      "source": "https://www.norskpetroleum.no/en/facts/field/fram/",
+      "text": "Directorate description: Fram is processed at Troll C and gas exported through Troll A to Kollsnes. Capacity can constrain production; a Troll-wide notice does not establish a Fram gas loss or an outage specifically at Troll C.",
+      "invalidated_by": "Scope-matched verified capacity/headroom.",
+      "findings": [
+        "N-009"
+      ]
+    },
+    {
+      "id": "EXT10",
+      "fields": [
+        "TROLL"
+      ],
+      "published_at": "2026-10-12",
+      "effective_from": "2026-10-12",
+      "special_method": "annual programme / seasonal swing",
+      "confidence": "dated published analysis",
+      "source": "https://my.energyaspects.com/redirects/publication/blt2f6fdb5614370e6a",
+      "text": "Daily technical capacity and annual gas programme are distinct. Retain the specialised model; use day-weighted independent annual diagnostics.",
+      "invalidated_by": "Active model or annual-programme definition changes.",
+      "findings": [
+        "N-002"
+      ]
+    },
+    {
+      "id": "EXT11",
+      "fields": [
+        "NORNE",
+        "VERDANDE"
+      ],
+      "published_at": "2026-10-29",
+      "effective_from": "2026-10-29",
+      "confidence": "operator description retrieved in supplied audit",
+      "source": "https://www.equinor.com/magazine/how-verdande-came-to-be",
+      "text": "Norne host and Verdande field production need explicit separation before helper re-anchoring.",
+      "comparison_scope_unresolved": true,
+      "invalidated_by": "Licence/host and missing-history mapping reconciled.",
+      "findings": [
+        "N-003",
+        "N-007"
+      ]
+    },
+    {
+      "id": "EXT12",
+      "fields": [
+        "ÆRFUGL NORD"
+      ],
+      "published_at": "2026-02-20",
+      "effective_from": "2026-02-20",
+      "confidence": "dated regulator description",
+      "source": "https://factpages.sodir.no/en/field/PageView/OrderedBy/ByDateUpdatedMax/38542241",
+      "text": "Short production period and decline are described; producing status remains listed. Zero reserves do not prove immediate cessation.",
+      "invalidated_by": "New dated field status or positive source observations.",
+      "findings": [
+        "N-010"
+      ]
+    },
+    {
+      "id": "REC-SOLVEIG-2026Q3",
+      "fields": [
+        "SOLVEIG"
+      ],
+      "published_at": "2026-10-29",
+      "effective_from": "2026-07-01",
+      "confidence": "Operator quarterly operating update; hydrocarbon and area scope",
+      "source": "https://mb.cision.com/Public/1629/4416733/a54df8560290e8ae.pdf",
+      "text": "Q3 report p8: Eiga efficiency recovered after the Q2 20-day turnaround; Solveig total hydrocarbon production increased. Phase 2 wells started in Q1. This supports considering recovery, but supplies no monthly licence-field gas rate. Gas export interruptions are also described.",
+      "recovery_supported": true,
+      "findings": [
+        "N-011"
+      ],
+      "invalidated_by": "A dated field-gas restart failure or later restriction; area efficiency is not a field gas cap."
+    },
+    {
+      "id": "REC-DRAUGEN-2026Q2",
+      "fields": [
+        "DRAUGEN"
+      ],
+      "published_at": "2026-07-16",
+      "effective_from": "2026-09-01",
+      "confidence": "Operator planned timing; restart unconfirmed",
+      "source": "https://okea.no/wp-content/uploads/2026/07/Q2-2026-Quarterly-report.pdf",
+      "text": "Q2 report p4 planned a September shutdown lasting 3.5 weeks; p14 describes power transmission testing expected in Q3, with project completion in 2028. Testing is not a confirmed production restart. Garn West South timing is a total hydrocarbon development assumption, not a measured gas increment.",
+      "interruption_period": "2026-09",
+      "restart_confirmed": false,
+      "findings": [
+        "N-011"
+      ],
+      "invalidated_by": "Dated restart and matched licence-field gas observations."
+    },
+    {
+      "id": "REC-DRAUGEN-2026Q3-trading",
+      "fields": [
+        "DRAUGEN"
+      ],
+      "published_at": "2026-10-27",
+      "effective_from": "2026-10-27",
+      "confidence": "Operator company-level trading update; no field restart confirmation",
+      "source": "https://okea.no/2026/10/okea-third-quarter-2026-trading-update/",
+      "text": "October trading update reports company production and sales only. It does not establish Draugen restart, field gas output or successful power-from-shore testing. The detailed Q3 report is scheduled for 3 November and is outside this review cutoff.",
+      "findings": [
+        "N-011"
+      ],
+      "invalidated_by": "Later detailed operating evidence, kept outside earlier-origin reviews."
+    },
+    {
+      "id": "REC-VEGA-HOST",
+      "fields": [
+        "VEGA"
+      ],
+      "published_at": "2026-02-20",
+      "effective_from": "2026-02-20",
+      "shared_assets": [
+        "Gjøa"
+      ],
+      "confidence": "Dated Directorate field description",
+      "source": "https://factpages.sodir.no/en/field/PageView/OrderedBy/ByDateUpdatedMax/4467595",
+      "text": "Description updated 20 February: Vega is produced by pressure depletion and processed at Gjøa, with gas exported through FLAGS. Production is prioritised within available Gjøa capacity. This verifies the host relationship, not current spare capacity or a field gas loss.",
+      "findings": [
+        "N-011"
+      ],
+      "invalidated_by": "Dated routing revision or compatible host throughput and capacity evidence."
+    }
+  ]
+}

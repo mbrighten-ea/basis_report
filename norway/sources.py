@@ -6,6 +6,7 @@ import os
 import re
 
 from .workbooks import now, state_path, write_json
+from . import performance
 
 TTLS = {'operational': 1800, 'prices': 1800, 'metadata': 86400, 'historical': None}
 
@@ -50,6 +51,26 @@ def registry(books):
             'note': 'Every source expression and submission formula is inspected as text; none is executed.'}
 
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+_NETWORK_ALLOWED = ContextVar('norway_network_allowed', default=True)
+
+
+def network_allowed():
+    return _NETWORK_ALLOWED.get()
+
+
+@contextmanager
+def read_policy(allow_network):
+    """Offline reviews replay exact identities, including expired frozen evidence."""
+    token = _NETWORK_ALLOWED.set(bool(allow_network))
+    try:
+        yield
+    finally:
+        _NETWORK_ALLOWED.reset(token)
+
+
 def cached_read(state, category, identity, loader, force=False):
     """Expired or failed data never silently revert to an old cached record."""
     state = state_path(state)
@@ -57,6 +78,16 @@ def cached_read(state, category, identity, loader, force=False):
     folder = state / 'source_cache' / category / key
     ttl = TTLS[category]
     paths = sorted(folder.glob('*.json')) if folder.exists() else []
+    if not _NETWORK_ALLOWED.get():
+        if paths:
+            prior = json.loads(paths[-1].read_text(encoding='utf-8'))
+            if prior.get('identity') != identity:
+                raise ValueError('Frozen source cache identity mismatch')
+            return {**prior, 'frozen_replay': True,
+                'freshness_note': 'Saved evidence for this exact cutoff; no claim of current freshness'}
+        return {'available':False, 'identity':identity, 'retrieved_at':None, 'ttl_seconds':ttl,
+            'data':None, 'reason':'No frozen evidence for selected cutoff; use Update external data',
+            'frozen_replay':True}
     if paths and not force:
         prior = json.loads(paths[-1].read_text(encoding='utf-8'))
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(prior['retrieved_at'])).total_seconds()
@@ -64,7 +95,9 @@ def cached_read(state, category, identity, loader, force=False):
             return prior
     stamp = now()
     try:
-        result = {'available': True, 'retrieved_at': stamp, 'identity': identity, 'data': loader(), 'ttl_seconds': ttl}
+        with performance.measure('shooju.request.'+category):
+            data = loader()
+        result = {'available': True, 'retrieved_at': stamp, 'identity': identity, 'data': data, 'ttl_seconds': ttl}
     except Exception as exc:
         return {'available': False, 'retrieved_at': stamp, 'identity': identity,
                 'reason': type(exc).__name__, 'stale_cache_available': bool(paths), 'data': None}
@@ -87,7 +120,7 @@ def connection():
 def published_production(state, month, cutoff, force=False):
     sid = r'teams\natural_gas\EUR\NO\gassco_total'
     def load():
-        from extract_eod import fetch
+        from eod.extract import fetch
         r = fetch(connection(), sid, cutoff, month + '-01', month + '-01')
         fields = r['fields']
         if fields.get('unit') != 'bcm' or fields.get('frequency') != 'monthly':
@@ -102,7 +135,7 @@ def forward_prices(state, month, quote_date, force=False):
     cutoff = min(quote_date + 'T23:59:59', datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S'))
     def load():
         import pandas as pd
-        from extract_basis import market_on_date, NBP_CONTRACT, TTF_CONTRACT, FX_SID
+        from basis.extract import market_on_date, NBP_CONTRACT, TTF_CONTRACT, FX_SID
         sources = {}
         # Existing helper expects three monthly points and a quarter; select the requested month explicitly.
         start = pd.Timestamp(month + '-01')

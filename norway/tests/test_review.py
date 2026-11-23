@@ -1,11 +1,11 @@
 """Offline safety/branch tests; optional local benchmark files are never committed."""
+from report_outputs import temporary_directory
 from dataclasses import replace
 import copy
 import json
 import math
 from pathlib import Path
 import sqlite3
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -72,8 +72,9 @@ class ArithmeticTests(unittest.TestCase):
     def test_month_days_and_units(self):
         dates = [f'2026-10-{d:02d}' for d in range(1, 20)]
         r = production.diagnostics(326.6342372265713, 331.2857894736842, '2026-10', dates)
-        self.assertAlmostEqual(r['deviation_mcm_d'], -4.6515522471129)
-        self.assertAlmostEqual(r['annualised_deviation_bcm'], -1.6978165701962)
+        self.assertAlmostEqual(r['deviation_mcm_d'], 4.6515522471129)
+        self.assertAlmostEqual(r['observed_discrepancy_mcm_d'], 4.6515522471129)
+        self.assertAlmostEqual(r['annualised_deviation_bcm'], 1.6978165701962)
         self.assertEqual(r['remaining_days'], 12)
         self.assertAlmostEqual(r['required_remaining_rate_to_hold_forecast_mcm_d'], 319.269279502)
         self.assertFalse(r['policy']['approved'])
@@ -102,18 +103,13 @@ class ArithmeticTests(unittest.TestCase):
 
 class PersistenceTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=ROOT / '.agent' / 'test-tmp')
-        self.state = state_path(ROOT / 'outputs' / ('norway-test-' + Path(self.tmp.name).name))
+        self.tmp = temporary_directory('norway')
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name) / 'review'
+        state_path(self.state)
         self.run = {'run_id': 'test-run'}
         history.save_run(self.state, self.run)
         self.identifier = history.propose(self.state, 'test-run', {'kind': 'no-change'})
-
-    def tearDown(self):
-        # Exact test-owned directory under outputs only; no production state is touched.
-        import shutil
-        self.assertTrue(self.state.is_relative_to(ROOT / 'outputs'))
-        shutil.rmtree(self.state)
-        self.tmp.cleanup()
 
     def test_acceptance_does_not_apply(self):
         history.decide(self.state, self.identifier, 'accepted', 'retain baseline')
@@ -173,12 +169,50 @@ class PersistenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             state_path(ROOT / 'excel_files')
 
+    def test_legacy_state_migrates_without_losing_snapshot_bytes(self):
+        with temporary_directory('norway') as tmp:
+            root = Path(tmp)
+            legacy = root / 'snapshots'
+            legacy.mkdir()
+            original = legacy / 'synthetic.xlsx'
+            original.write_bytes(b'immutable synthetic input')
+            sha = digest(original)
+            internal = state_path(root)
+            self.assertEqual(internal, root / '.state')
+            self.assertEqual(digest(internal / 'snapshots/synthetic.xlsx'), sha)
+            self.assertFalse(legacy.exists())
+            self.assertEqual(state_path(internal), internal)
+
+    def test_conflicting_legacy_state_is_preserved(self):
+        with temporary_directory('norway') as tmp:
+            root = Path(tmp)
+            (root / 'snapshots').mkdir()
+            (root / '.state/snapshots').mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, 'Both old and new'):
+                state_path(root)
+            self.assertTrue((root / 'snapshots').exists())
+            self.assertTrue((root / '.state/snapshots').exists())
+
+    def test_direct_export_preserves_runs_and_keeps_one_visible_monthly_file(self):
+        first = {'schema_version': '1.0', 'run_id': 'direct-first', 'reporting_month': '2026-10'}
+        old = review.export(self.state, first)
+        second = {**first, 'run_id': 'direct-second'}
+        current = review.export(self.state, second)
+        self.assertFalse(old.exists())
+        self.assertEqual(list(self.state.glob('norway-2026-10_*.json')), [current])
+        with history.database(self.state) as db:
+            ids = {r[0] for r in db.execute('SELECT id FROM runs')}
+        self.assertTrue({'direct-first', 'direct-second'} <= ids)
+        with self.assertRaises(ValueError):
+            review.export(self.state, {**second, 'bad': float('nan')})
+        self.assertEqual(list(self.state.glob('norway-2026-10_*.json')), [current])
+
     def test_policy_requires_explicit_approval_and_stays_out_of_imports(self):
         self.assertFalse(history.approved_policy(self.state)['approved'])
-        policy = history.approve_policy(self.state, 2.5, 1.2, 1.8, 'Analyst approved provisional review limits')
-        self.assertTrue(policy['approved'])
-        self.assertEqual(policy['threshold'], 2.5)
-        self.assertEqual(history.history(self.state)[-1]['status'], 'accepted')
+        before = history.history(self.state)
+        with self.assertRaises(ValueError):
+            history.approve_policy(self.state, 2.5, 1.2, 1.8, 'Retired review limits')
+        self.assertEqual(history.history(self.state), before)
         with self.assertRaises(ValueError):
             history.approve_policy(self.state, float('nan'), 2, 1, 'invalid')
 
@@ -206,8 +240,8 @@ class WorkbookBenchmarkTests(unittest.TestCase):
         if not cls.production.exists() or not cls.flows.exists():
             raise unittest.SkipTest('Private reference workbooks absent; use local ingest and validate')
         cls.hashes = [digest(cls.production), digest(cls.flows)]
-        ingest(cls.production, cls.flows)
-        with opened() as (_, books):
+        from norway.tests.reference import reference_opened
+        with reference_opened() as (_, books):
             cls.books = books
 
     @classmethod
@@ -254,19 +288,40 @@ class WorkbookBenchmarkTests(unittest.TestCase):
     def test_full_bundle_and_filtered_asof(self):
         daily = review.daily_observations(self.books['flows'], '2026-10', '2026-10-10')
         self.assertEqual(len(daily), 10)
-        bundle = review.analyse(DEFAULT_STATE, '2026-10', '2026-10-19')
+        from norway.tests.reference import registration
+        bundle = review.analyse(DEFAULT_STATE, '2026-10', '2026-10-19', registration()['id'])
         json.dumps(bundle, allow_nan=False)
         self.assertEqual(bundle['production']['diagnostics']['observed_days'], 19)
         self.assertAlmostEqual(bundle['production']['diagnostics']['actual_mtd_mcm_d'], 331.2857894736842)
         self.assertTrue(any('subtracts EB465 twice' in w for w in bundle['warnings']))
         self.assertFalse(bundle['prices']['available'])
         self.assertEqual(bundle['production']['candidates'][0]['kind'], 'no-change')
+        compact = review.compact_bundle(bundle)
+        self.assertLess(len(json.dumps(compact)), len(json.dumps(bundle)) / 3)
+        self.assertNotIn('sid_lineage', compact)
+        self.assertEqual(compact['production']['conditional_forecast'], bundle['production']['conditional_forecast'])
+        reconciliation = compact['maintenance']['production_reconciliation']
+        self.assertIsNone(reconciliation['incremental_expected_production_loss_mcm_d'])
+        losses=compact['production']['conditional_forecast']['incremental_loss_transformations']
+        if losses:
+            self.assertAlmostEqual(reconciliation['specified_scenario_full_month_production_loss_mcm_d'],
+                sum(r['lost_volume_mcm'] for r in losses)/31)
+            self.assertTrue(any(r.get('frozen_replay') for r in bundle['maintenance']['retrieval_evidence']))
+        else:
+            self.assertIsNone(reconciliation['specified_scenario_full_month_production_loss_mcm_d'])
+        from norway import forecast
+        inputs = compact['production']['conditional_forecast']['inputs']
+        replay = forecast.month_end(compact['production']['diagnostics'], inputs['daily_actuals'], inputs['assumptions'])
+        self.assertEqual(replay, compact['production']['conditional_forecast'])
+        halten = next(f for f in compact['production']['field_registry'] if f['column'] == 'GK')
+        self.assertTrue({'2025-10', '2026-07', '2026-09', '2026-10', '2026-11'} <=
+                        {h['month'] for h in halten['profile_diagnostics']['history']})
 
     def test_cli_simulation_and_export_in_isolated_state(self):
         import contextlib
         import io
         from norway.__main__ import main
-        with tempfile.TemporaryDirectory(dir=ROOT / 'outputs', prefix='norway-cli-test-') as tmp:
+        with temporary_directory('norway') as tmp:
             ingest(self.production, self.flows, tmp)
             capture = io.StringIO()
             with contextlib.redirect_stdout(capture):
@@ -278,8 +333,26 @@ class WorkbookBenchmarkTests(unittest.TestCase):
             self.assertEqual(saved['kind'], 'flows')
             dest = review.export(tmp, run)
             self.assertTrue(dest.is_relative_to(Path(tmp)))
-            self.assertEqual(dest.name, 'review_bundle.json')
-            self.assertEqual(json.loads(dest.read_text(encoding='utf-8'))['schema_version'], '1.0')
+            self.assertEqual(dest.parent, Path(tmp))
+            self.assertRegex(dest.name, r'^norway-2026-10_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}(?:_r\d+)?\.json$')
+            self.assertEqual(json.loads(dest.read_text(encoding='utf-8'))['schema_version'], '1.3')
+            newer = review.export(tmp, run)
+            self.assertNotEqual(dest, newer)
+            self.assertFalse(dest.exists())
+            self.assertEqual(list(Path(tmp).glob('norway-2026-10_*.json')), [newer])
+            self.assertTrue((Path(tmp) / '.state' / 'review.sqlite').exists())
+            capture = io.StringIO()
+            with contextlib.redirect_stdout(capture):
+                code = main(['--state', tmp, 'simulate', '--month', '2026-10', '--as-of', '2026-10-19',
+                             '--field', 'BI', '--maintenance-offset', '-4.385733414496252'])
+            self.assertEqual(code, 0)
+            maintenance_result = json.loads(capture.getvalue())
+            self.assertAlmostEqual(maintenance_result['gassco_change_mcm_d'], .385733414496252)
+            self.assertEqual(maintenance_result['changes'][0]['cell'], 'Production mcm_d!BJ465')
+            invalid = {**run, 'invalid': float('nan')}
+            with self.assertRaises(ValueError):
+                review.export(tmp, invalid)
+            self.assertEqual(list(Path(tmp).glob('norway-2026-10_*.json')), [newer])
 
 
 if __name__ == '__main__':
