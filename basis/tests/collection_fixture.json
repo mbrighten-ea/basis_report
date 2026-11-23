@@ -1,0 +1,324 @@
+{
+  "source": "Representative licensed Shooju archive reads, checked 9 November 2026; only relevant fields retained",
+  "argus": {
+    "2026-11-06": [
+      {
+        "sid": "Argus\\Prices\\110730603\\8@asof:2026-11-06T23:59:59",
+        "fields": {
+          "source": "Argus",
+          "code_id": "11073",
+          "pricetype": "midpoint",
+          "timestamp": "London close",
+          "product": "Natural gas ZTP-TTF Eur/MWh basis month",
+          "contract_obj": {
+            "forward_year": "2027",
+            "forward_period": "2"
+          },
+          "quote_id": "110730603",
+          "unit": "eur_MWh"
+        },
+        "points": {
+          "2026-11-06 00:00:00": 0.375
+        }
+      },
+      {
+        "sid": "Argus\\Prices\\250960601\\8@asof:2026-11-06T23:59:59",
+        "fields": {
+          "source": "Argus",
+          "code_id": "25096",
+          "pricetype": "midpoint",
+          "timestamp": "London close",
+          "product": "Natural gas NBP-TTF p/th basis quarter",
+          "contract_obj": {
+            "forward_year": "2027",
+            "forward_period": "1"
+          },
+          "quote_id": "250960601",
+          "unit": "p_therm"
+        },
+        "points": {
+          "2026-11-06 00:00:00": 2.45
+        }
+      },
+      {
+        "sid": "Argus\\Prices\\110790601\\8@asof:2026-11-06T23:59:59",
+        "fields": {
+          "source": "Argus",
+          "code_id": "11079",
+          "pricetype": "midpoint",
+          "timestamp": "London close",
+          "product": "Natural gas ZTP-TTF Eur/MWh basis quarter",
+          "contract_obj": {
+            "forward_year": "2027",
+            "forward_period": "1"
+          },
+          "quote_id": "110790601",
+          "unit": "eur_MWh"
+        },
+        "points": {
+          "2026-11-06 00:00:00": 0.275
+        }
+      },
+      {
+        "sid": "Argus\\Prices\\250950604\\8@asof:2026-11-06T23:59:59",
+        "fields": {
+          "source": "Argus",
+          "code_id": "25095",
+          "pricetype": "midpoint",
+          "timestamp": "London close",
+          "product": "Natural gas NBP-TTF p/th basis month",
+          "contract_obj": {
+            "forward_year": "2027",
+            "forward_period": "3"
+          },
+          "quote_id": "250950604",
+          "unit": "p_therm"
+        },
+        "points": {
+          "2026-11-06 00:00:00": -1.278
+        }
+      },
+      {
+        "sid": "Argus\\Prices\\250950602\\8@asof:2026-11-06T23:59:59",
+        "fields": {
+          "source": "Argus",
+          "code_id": "25095",
+          "pricetype": "midpoint",
+          "timestamp": "London close",
+          "product": "Natural gas NBP-TTF p/th basis month",
+          "contract_obj": {
+            "forward_year": "2027",
+            "forward_period": "1"
+          },
+          "quote_id": "250950602",
+          "unit": "p_therm"
+        },
+        "points": {
+          "2026-11-06 00:00:00": 4.569
+        }
+      },
+      {
+        "sid": "Argus\\Prices\\110730602\\8@asof:2026-11-06T23:59:59",
+        "fields": {
+          "source": "Argus",
+          "code_id": "11073",
+          "pricetype": "midpoint",
+          "timestamp": "London close",
+          "product": "Natural gas ZTP-TTF Eur/MWh basis month",
+          "contract_obj": {
+            "forward_year": "2027",
+            "forward_period": "1"
+          },
+          "quote_id": "110730602",
+          "unit": "eur_MWh"
+        },
+        "points": {
+          "2026-11-06 00:00:00": 0.45
+        }
+      },
+      {
+        "sid": "Argus\\Prices\\250950603\\8@asof:2026-11-06T23:59:59",
+        "fields": {
+          "source": "Argus",
+          "code_id": "25095",
+          "pricetype": "midpoint",
+          "timestamp": "London close",
+          "product": "Natural gas NBP-TTF p/th basis month",
+          "contract_obj": {
+            "forward_year": "2027",
+            "forward_period": "2"
+          },
+          "quote_id": "250950603",
+          "unit": "p_therm"
+        },
+        "points": {
+          "2026-11-06 00:00:00": 4.078
+        }
+      }
+    ],
+    "2026-10-16": [
+      {
+        "sid": "Argus\\Prices\\250960601\\8@asof:2026-10-16T23:59:59",
+        "fields": {
+          "source": "Argus",
+          "code_id": "25096",
+          "pricetype": "midpoint",
+          "timestamp": "London close",
+          "product": "Natural gas NBP-TTF p/th basis quarter",
+          "contract_obj": {
+            "forward_year": "2027",
+            "forward_period": "1"
+          },
+          "quote_id": "250960601",
+          "unit": "p_therm"
+        },
+        "points": {
+          "2026-10-16 00:00:00": 2.67
+        }
+      },
+      {
+        "sid": "Argus\\Prices\\250950604\\8@asof:2026-10-16T23:59:59",
+        "fields": {
+          "source": "Argus",
+          "code_id": "25095",
+          "pricetype": "midpoint",
+          "timestamp": "London close",
+          "product": "Natural gas NBP-TTF p/th basis month",
+          "contract_obj": {
+            "forward_year": "2027",
+            "forward_period": "2"
+          },
+          "quote_id": "250950604",
+          "unit": "p_therm"
+        },
+        "points": {
+          "2026-10-16 00:00:00": 4.479
+        }
+      },
+      {
+        "sid": "Argus\\Prices\\250950603\\8@asof:2026-10-16T23:59:59",
+        "fields": {
+          "source": "Argus",
+          "code_id": "25095",
+          "pricetype": "midpoint",
+          "timestamp": "London close",
+          "product": "Natural gas NBP-TTF p/th basis month",
+          "contract_obj": {
+            "forward_year": "2027",
+            "forward_period": "1"
+          },
+          "quote_id": "250950603",
+          "unit": "p_therm"
+        },
+        "points": {
+          "2026-10-16 00:00:00": 5.038
+        }
+      },
+      {
+        "sid": "Argus\\Prices\\250950605\\8@asof:2026-10-16T23:59:59",
+        "fields": {
+          "source": "Argus",
+          "code_id": "25095",
+          "pricetype": "midpoint",
+          "timestamp": "London close",
+          "product": "Natural gas NBP-TTF p/th basis month",
+          "contract_obj": {
+            "forward_year": "2027",
+            "forward_period": "3"
+          },
+          "quote_id": "250950605",
+          "unit": "p_therm"
+        },
+        "points": {
+          "2026-10-16 00:00:00": -1.485
+        }
+      }
+    ]
+  },
+  "forecasts": {
+    "2026-11-09T14:44:02": {
+      "NBP EA basis": {
+        "values": [
+          4.221829255830374,
+          3.0335087982754985,
+          -1.3853661284362313
+        ],
+        "fields": {
+          "country": "United_Kingdom",
+          "lifecycle_stage": "forecast",
+          "energy_product": "natural_gas",
+          "economic_property": "price",
+          "forecast_start_date": "2026-11-01T00:00:00",
+          "description": "NBP-TTF basis forecast in p/th",
+          "source": "energy_aspects",
+          "display_source": "BBL|INT|National Grid",
+          "ea_data_service": "yes",
+          "source_file": "E:\\2. Research - Gas\\2. Spreadsheets\\1. Europe\\SO Data\\UK\\NBP-TTF forecaster.xlsx",
+          "frequency": "monthly",
+          "unit": "p_therm",
+          "region": "EUR",
+          "country_iso": "GB",
+          "meta.updated_at": 1794230787304
+        }
+      },
+      "ZTP EA basis": {
+        "values": [
+          0.21079237953817043,
+          0.08882661558707965,
+          -0.21389906651210258
+        ],
+        "fields": {
+          "country": "Belgium",
+          "lifecycle_stage": "forecast",
+          "forecast_start": "2026-11-01",
+          "energy_product": "natural_gas",
+          "economic_property": "price",
+          "description": "ZTP-TTF basis forecast in Eur/MWh",
+          "forecast_start_date": "2026-11-01T00:00:00",
+          "source": " ",
+          "display_source": " ",
+          "ea_data_service": "no",
+          "source_file": "https://github.com/energyaspects/ztp_ttf_spread_model",
+          "frequency": "monthly",
+          "unit": "eur/MWh",
+          "training_rows": 107,
+          "region": "EUR",
+          "country_iso": "BE",
+          "source_model": "constrained_4_ridge_alpha1",
+          "meta.updated_at": 1794228233476
+        }
+      }
+    },
+    "2026-10-19T11:09:55": {
+      "NBP EA basis": {
+        "values": [
+          3.92315900032139,
+          2.2889714969669406,
+          -1.4048572207887942
+        ],
+        "fields": {
+          "country": "United_Kingdom",
+          "lifecycle_stage": "forecast",
+          "energy_product": "natural_gas",
+          "economic_property": "price",
+          "forecast_start_date": "2026-10-01T00:00:00",
+          "description": "NBP-TTF basis forecast in p/th",
+          "source": "energy_aspects",
+          "display_source": "BBL|INT|National Grid",
+          "ea_data_service": "yes",
+          "source_file": "E:\\2. Research - Gas\\2. Spreadsheets\\1. Europe\\SO Data\\UK\\NBP-TTF forecaster.xlsx",
+          "frequency": "monthly",
+          "unit": "p_therm",
+          "region": "EUR",
+          "country_iso": "GB",
+          "meta.updated_at": 1794230787304
+        }
+      },
+      "ZTP EA basis": {
+        "values": [
+          0.012942283712559316,
+          -0.14618241845814117,
+          -0.4682525005612009
+        ],
+        "fields": {
+          "country": "Belgium",
+          "lifecycle_stage": "forecast",
+          "forecast_start": "2026-10-01",
+          "energy_product": "natural_gas",
+          "economic_property": "price",
+          "description": "ZTP-TTF basis forecast in Eur/MWh",
+          "forecast_start_date": "2026-10-01T00:00:00",
+          "source": " ",
+          "display_source": " ",
+          "ea_data_service": "no",
+          "source_file": "E:\\2. Research - Gas\\2. Spreadsheets\\1. Europe\\SO Data\\Belgium\\New Belgian Balance\\SO - Belgian Balance (new one, work in progress).xlsx",
+          "frequency": "monthly",
+          "unit": "eur/MWh",
+          "region": "EUR",
+          "country_iso": "BE",
+          "meta.updated_at": 1794228233476
+        }
+      }
+    }
+  }
+}
