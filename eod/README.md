@@ -1,5 +1,161 @@
 # Minimal EOD extractor
 
+## TTF dealer gamma and conditional hedging (9 November 2026)
+
+`positioning.dealer_gamma` uses exact Shooju SIDs under
+`teams\ea_qa\quant_options\dealers\TTF\`: `dealer_gamma_exposure_m1`–`m4`,
+the M1 downside/upside/imbalance components and
+`dealer_hedging_flow_aggregated\down_1`–`down_4` / `up_1`–`up_4`.
+The two `1sigma` scenarios are optional. All are **model estimates** despite
+the source's `actual` lifecycle label. Gamma units are contracts per EUR1 move;
+conditional hedging is lots, aggregated over M1–M4 with EA's IV weights.
+Positive flow means dealers buy; negative means dealers sell.
+
+Each input retains its UTC observation label, previous comparable value/date,
+exact source SID, description, units, `current_tenor`, archive cutoff and any
+snapshot identifiers. Model calculation/release times remain null: neither
+midnight labels nor catalogue `meta.updated_at` establish publication. Tenors
+must match their rolling contract rank and the four-contract flow basket;
+verified ICE expiry metadata is respected. Current metadata cannot identify
+historical tenors independently. Changes across an inferred roll are withheld.
+Gamma daily changes require the preceding weekday; unknown holiday/session
+gaps remain null. Flow changes use the preceding comparable model observation
+in the **same extracted archive vintage**, not an original-release revision.
+
+Component validation checks total = downside + upside and imbalance = downside
+minus upside. Marginal flows subtract consecutive cumulative EUR1 scenarios,
+starting from zero move. Asymmetry retains signed down/up estimates and reports
+their signed difference and difference of magnitudes. Derived comparisons
+require matching dates, contracts, archive cutoffs and any returned model jobs.
+Missing, stale (>4 calendar days), invalid or mismatched inputs remain explicit
+in `quality`. Future observation labels and source vintages are excluded.
+Older saved snapshots replay with dealer inputs unavailable.
+
+`reference_price` uses only an identified fixed-month ICE settlement on the
+model observation date and lists the inputs to which it applies. No current
+intraday price substitution occurs. CTA remains a separately dated model
+position; flows/horizons are not combined. No realised activity, price floor or
+market impact is inferred. Absolute strike positions are omitted: percentage
+`moneyness_ts` labels do not independently establish euro strikes.
+
+Regression evidence contains actual 5–6 November points retrieved at
+`2026-11-09T17:45:24Z` in `tests/fixtures/dealer_gamma_20261106.json`. November 6
+M1–M4 gamma was −13.5499, −64.8240, +29.7275, +1.9227; −EUR1 and +EUR4 scenarios
+were −52.2329 and +118.4734 lots. A separate live read at the November 6 EOD
+cutoff had points only through November 5; those earlier values also differed
+from the November 9 archive. The extractor preserves this source-vintage
+distinction and does not backfill later data into an earlier cutoff.
+
+Run the focused suite with the workspace interpreter:
+`python -B -m unittest discover -s eod/tests -v` (see workspace instructions
+for the mandatory absolute Python executable).
+
+Validation/restart: 51 EOD tests passed, including the actual-observation
+regressions and missing/date/tenor/sign/staleness/settlement/cutoff cases.
+The representative live extraction and replay are in
+`outputs/eod/dealer-gamma-verified-20261109.json`, using raw evidence in
+`outputs/eod/dealer-gamma-after-20261109.snapshot.json`. Price, physical,
+forecast and CTA fields match the independent pre-change extraction at the
+same cutoff; original sources and quality entries are preserved. Task branch:
+`feature/eod-dealer-gamma`, base `c1416a14fceeee9944411be3be2ab0f9afaa4f60`.
+No task commit or push: the existing untracked EOD relocation and unrelated
+staged work prevent an isolated implementation commit. The index is unchanged.
+Task-only changes and verification evidence are preserved under the ignored
+`outputs/eod/dealer-gamma_20261106/` folder; review `task.patch` without staging the relocation.
+
+## Desk context (27 October 2026)
+
+`prices.desk_context` adds a compact front-month handover: requested-session
+and previous comparable official settlements, delivery contract, source and
+status. A date-labelled settlement has `observed_at: null`; neither the midnight
+label nor the extraction clock is a trade timestamp. Missing, expired,
+misidentified or cutoff-misaligned observations are not promoted into this view.
+The existing settlement selection and numerical fields are unchanged. Scheduled
+extractions still cannot supply the current day's official settlement; no price
+is substituted. Historical replay retains any genuine requested-date settlement
+already present in its evidence.
+
+The context's `unavailable` object gives short reasons for indicative prices,
+intraday ranges, session sequences and historical milestones. No new provider
+or optional-feed adapter was introduced. Two bounded Shooju sample queries at
+2026-10-27 09:53:59 UTC inspected the existing November 2026 ICE family and the
+already documented Bloomberg November mapping, for 26-27 October. The nine ICE
+series were end-of-day fields, without a high/low mapping or observations in
+that sample window. Bloomberg was daily and returned no sample observations.
+The previously documented rolling EEX settlement mappings were stale and lacked
+verified contract/roll identity. Discovery stopped: this is not evidence that
+all providers or all historical dates lack data. No sample quote is an ongoing
+feed, and no extrema or narrative are inferred from incomplete coverage.
+
+`forecasts.desk_context` explicitly leaves approved current/prior views, approved
+revisions and documented drivers unavailable. Existing Shooju balance/price
+archives establish neither published EA approval nor a dated explanation of
+drivers. Numerical archive differences remain in their existing quarantine;
+they do not become house views or causal explanations. A published-research
+integration is deferred, with no approval register or new workflow.
+
+## Curve comparisons and provenance
+
+Schema 3 keeps its existing keys and adds `prices.spreads.Q1-Q2`,
+`January-March`, `March-April` and `summer-winter`. Each is first leg minus
+second, with `legs`, `value`, `previous_value`, `change`, `status`, `method`
+and a nullable `reason`. Each leg includes fixed `delivery_months`, values,
+changes and `current`/`previous` observation provenance. Differences are
+calculated before four-decimal rounding; displayed numbers may not reconcile
+exactly after rounding.
+
+Selection uses the next full forward period: Q1-Q2 and January-March use
+next year's January; March-April uses the next March strictly after the trade
+date; summer-winter uses the next April strictly after the trade date and the
+following October-March winter. It does not combine an underway delivery
+period with a forward strip. Both sessions use the same delivery months.
+
+No correctly identified direct ICE quarter/season mapping is currently
+available here. Those legs are explicitly synthetic. Monthly weights are
+elapsed UTC hours between 06:00 Europe/Amsterdam on the first of each month
+and 06:00 on the first of the next month, including DST. March 2027 has 743
+hours; October 2027 has 745. This replaces EOD's earlier day weighting, per
+[ICE TFM specification 27996665](https://www.ice.com/products/27996665/Dutch-TTF-Gas-Futures).
+Basis equal-month averages and direct Argus quarterly quotes are unchanged.
+
+Monthly contracts add `current` and `previous` objects with settlement date,
+source references, full contract identities, delivery months and status:
+`verified_official_settlement`, `previous_session_official_settlement`,
+`synthetic_calculated_value` or `unavailable`. Legacy evidence lacking verified
+ICE identity uses `unverified_archive_observation`; it is not promoted to an
+official settlement. Synthetic observations expose `inputs_verified`.
+An expired, missing or incomplete leg stays null; no older quote is substituted.
+
+`prices.session_coverage` reports unresolved weekdays absent across all fetched
+contracts. They may be exchange holidays: this is not a verified session calendar.
+Affected previous/five-session comparisons are withheld rather than skipping the
+gap. Weekends alone do not trigger this check. A missing point in one contract
+still uses the common session and stays null.
+
+Every `forecasts.unverified_archive.snapshot` series adds `provenance`: source,
+SID, archive job/snapshot identity, effective archive cutoff, calculation date,
+publication time and release state. Retained physical records keep their prior
+cutoff when recorded; older retained records without a per-series query cutoff
+have null `archive_cutoff` and a separate `snapshot_cutoff` for context. TTF keeps
+its separate source vintage. Calculation/publication dates stay
+null because archive identities and delivery dates do not establish either.
+Release state remains `unverified_archive`, approval is not determined by the
+extractor, and diagnostic differences remain quarantined. No approval selector
+or published-pending revision input is introduced.
+
+Old snapshots remain replayable; newly required months absent from an old
+snapshot yield nulls with reasons. Replay uses the current calculation code,
+including the corrected hour weights; it does not reproduce the old day-weighted
+numerical results bit for bit. No new dependencies or live pricing sources.
+
+## Output location
+
+New runs default to timestamped JSON under `outputs/eod/`, with raw evidence in
+the adjacent `.snapshot.json`. `--output outputs/eod/<filename>.json` chooses an
+explicit filename; existing files are never overwritten. Replay inputs may be
+anywhere inside this repository, including retained module-owned validation snapshots.
+Historical paths below describe the original audit runs.
+
 ## 18 October 2026: verified dashboard mappings
 
 Read-only inspection of `gas_python_dash` identified sources now added directly
@@ -50,8 +206,8 @@ Validation: 20 offline tests pass, including rate averaging, full-cohort fill,
 capacity age, duplicate conflicts, date alignment, archive-ID handling and
 maintenance zero/missing windows. Live report date 18 October, explicitly using
 16 October as the settlement session, had no retrieval/metadata errors. Saved
-raw evidence: `.agent/eod-dashboard-additions-2026-10-18.snapshot.json`; final
-deterministic replay: `.agent/eod-dashboard-verified-2026-10-18.json`. All 31
+raw evidence: `outputs/eod/source-validation_20261014-18/eod-dashboard-additions-2026-10-18.snapshot.json`; final
+deterministic replay: `outputs/eod/source-validation_20261014-18/eod-dashboard-verified-2026-10-18.json`. All 31
 maintenance rows have report-day and complete next-week values. AGSI fills are
 60.4037% for 45 German facilities and 64.3234% for 6 Dutch facilities, both dated
 16 October. Basis script, README and launcher hashes are unchanged. Continue on
@@ -60,7 +216,7 @@ and no remote publication is authorised.
 
 ## 16 October 2026: EA Live data extension (additive schema 3)
 
-Implemented in `extract_eod.py`; the Basis extractor, README and launcher are
+Implemented in `eod/extract.py`; the Basis extractor, README and launcher are
 unchanged. Existing JSON keys and the ICE settlement policy are retained.
 New daily data share `meta.asof_utc`. Observation/model dates are distinct from
 archive extraction and unverified publication times. No credentials are stored
@@ -121,15 +277,15 @@ Unavailable / intentionally not inferred:
   conflicts with EUR/MWh descriptions, and contract/price bands are unverified.
   Dealer exposure, sign and bands remain null.
 
-Discovery evidence (ignored local scratch): `.agent/live-extension-catalogue.json`,
-`.agent/live-extension-source-evidence.json`, `.agent/live-extension-storage-quant.json`.
+Discovery evidence (ignored local scratch): `outputs/eod/source-validation_20261014-18/live-extension-catalogue.json`,
+`outputs/eod/source-validation_20261014-18/live-extension-source-evidence.json`, `outputs/eod/source-validation_20261014-18/live-extension-storage-quant.json`.
 These are retained Shooju metadata/points, not proof of release clocks or complete
 tracking coverage. No scraping or manual input system was introduced.
 
 Validation: all 16 offline tests passed. Live extraction at
 `2026-10-16T21:11:20Z` had zero retrieval/metadata errors. The final compact
-output is `.agent/eod-ea-live-2026-10-16.json` (22,718 bytes), replayed from
-`.agent/eod-live-extension-2026-10-16.snapshot.json`. Calculation checks,
+output is `outputs/eod/source-validation_20261014-18/eod-ea-live-2026-10-16.json` (22,718 bytes), replayed from
+`outputs/eod/source-validation_20261014-18/eod-live-extension-2026-10-16.snapshot.json`. Calculation checks,
 source-reference checks, deterministic replay and compatibility with the older
 16 October snapshot passed. Today's ICE settlements remain missing at this
 cutoff; the preceding 15 October November settlement is 86.432 EUR/MWh.
@@ -161,8 +317,8 @@ the 14 October baseline. This run first appears between the tested 12 October
 16:00 and 18:00 UTC cutoffs; its editorial vintage/publication remains unknown.
 No new Thursday run is present at either tested cutoff, so revisions stay null.
 Today's settlements are null at both cutoffs; physical/QA sections complete.
-Outputs: `.agent/eod-thursday-1330-final.json` and
-`.agent/eod-thursday-1420-final.json`; live raw snapshots have matching
+Outputs: `outputs/eod/source-validation_20261014-18/eod-thursday-1330-final.json` and
+`outputs/eod/source-validation_20261014-18/eod-thursday-1420-final.json`; live raw snapshots have matching
 `-verified.snapshot.json` filenames. Eleven tests, including new/unchanged/
 partial model uploads and ICE metadata/missing quotes, pass. A real post-arrival
 Thursday revision remains untested because that run is not yet available.
@@ -171,7 +327,7 @@ Thursday revision remains untested because that run is not yet available.
 
 The review findings below supersede the initial audit where new sources were
 found. The original example and raw snapshot remain unchanged. Revised example:
-`.agent/eod-reviewed-final-2026-10-14.json`, with adjacent `.snapshot.json`.
+`outputs/eod/source-validation_20261014-18/eod-reviewed-final-2026-10-14.json`, with adjacent `.snapshot.json`.
 Read-only discovery preceded these corrections; no external files were changed.
 
 ### Price benchmark and historical availability
@@ -199,7 +355,7 @@ ICE Shooju metadata incorrectly labels TFM `usd_MWh`; the official
 [ICE Endex TTF contract specification](https://greentrace.ice.com/api/productguide/spec/27996665/pdf)
 quotes EUR/MWh. This conflict is another reason not to substitute the ICE feed
 silently. Audit responses are retained in
-`.agent/eod-review-price-evidence.json`, with exact query cutoffs and metadata.
+`outputs/eod/source-validation_20261014-18/eod-review-price-evidence.json`, with exact query cutoffs and metadata.
 
 For the CME-labelled source, 14 October settlement is absent at 15:00, 17:00 and
 20:00 UTC, but present at 22:59:59 UTC. This brackets **retained Shooju archive
@@ -279,25 +435,24 @@ average change -5.8214 mcm per daily period. Germany HDD forecast mean for
 15–21 October is 7.1237 C degree-days, with issue time still unverified.
 QA ratio equality was checked on all five available sessions from 7–13 October
 (maximum error zero); exact model/QA responses are retained in
-`.agent/eod-review-model-evidence.json`. Basis SHA-256 is unchanged from below;
+`outputs/eod/source-validation_20261014-18/eod-review-model-evidence.json`. Basis SHA-256 is unchanged from below;
 no Basis code or pre-existing staged entries were modified.
 
 Read-only source audit completed 15 October 2026 before implementation. The
-existing `extract_basis.py`, README, launcher and workbooks were left unchanged.
+existing `basis/extract.py`, README, launcher and workbooks were left unchanged.
 No packages, external repository scripts, dashboards or Shooju records were changed.
 
-Run from `report_data` with the workspace interpreter:
+Run from `gas-reporting` with the workspace interpreter:
 
 ```powershell
 $env:PYTHONDONTWRITEBYTECODE = '1'
-& 'C:\Users\martell.brighten\Documents\repos\.envs\env1.0\python.exe' extract_eod.py 2026-10-14 --output .agent/eod-example.json
+& 'C:\Users\martell.brighten\Documents\repos\.envs\env1.0\python.exe' -m eod 2026-10-14 --output outputs/eod/eod-example.json
 ```
 
 Use a new filename on every run. This writes compact JSON plus
-`.agent/eod-example.snapshot.json`, containing full-precision retrieved points,
+`outputs/eod/eod-example.snapshot.json`, containing full-precision retrieved points,
 metadata, exact archive cutoff, errors and extraction timestamp. Outputs must
-resolve inside this repository. `.agent/` is already ignored by Git. Other output
-directories are allowed inside the repository but are not automatically ignored.
+resolve inside `outputs/eod/`, whose generated contents are ignored by Git.
 
 `--trade-date YYYY-MM-DD` selects the exact market session, for example the last
 session before a weekend report. There is no automatic weekend/holiday fallback.
@@ -311,8 +466,8 @@ unrelated sections. Argument/configuration errors return exit 2.
 Replay without credentials or network:
 
 ```powershell
-& 'C:\Users\martell.brighten\Documents\repos\.envs\env1.0\python.exe' extract_eod.py 2026-10-14 --replay .agent/eod-example.snapshot.json --output .agent/eod-replay.json
-& 'C:\Users\martell.brighten\Documents\repos\.envs\env1.0\python.exe' -m unittest test_eod -v
+& 'C:\Users\martell.brighten\Documents\repos\.envs\env1.0\python.exe' -m eod 2026-10-14 --replay "outputs/eod/<saved-report>.snapshot.json" --output outputs/eod/eod-replay.json
+& 'C:\Users\martell.brighten\Documents\repos\.envs\env1.0\python.exe' -m unittest discover -s eod/tests -v
 ```
 
 ## Confirmed mappings and limitations
@@ -441,11 +596,13 @@ cutoff (`2026-10-14T22:59:59Z`). November settlement 87.138, previous session
 87.223, fifth prior session (7 October) 78.080: changes -0.085 and +9.058 EUR/MWh.
 Offline tests cover expiry, fixed-contract history, missing constituent/session,
 zero versus missing, complete physical windows, provenance dates and replay.
-Existing `.agent/validate_json.py` is the Basis live validation entry point.
-It passed unchanged, including readable/JSON output, both archived vintages,
+Historical `retired artifact validate_json.py` results below are retained provenance; that
+helper targets the retired root extractor and is not a current entry point. Use
+`-m basis` with the approved interpreter and `basis/tests` for current checks.
+The historical run passed, including readable/JSON output, both archived vintages,
 balance reconciliation, contributions, price differences and missing inputs.
 The six EOD offline tests and live historical extraction/replay passed. Final
-example: `.agent/eod-verified.json` (8,149 bytes), with adjacent raw snapshot.
+example: `outputs/eod/source-validation_20261014-18/eod-verified.json` (8,149 bytes), with adjacent raw snapshot.
 Basis script SHA-256 remained
 `F1EC6C33374E877EBBB18C748B3C36967819DB5BA6461C3AE59361C7B49B8EF8`.
 
@@ -455,4 +612,4 @@ tree; do not include them in an EOD commit. No remote publication was authorised
 Git author identity was found in norway-gas-routing's local Git configuration
 and reused through command-scoped settings for the isolated EOD commit. No Git
 configuration or external repository was changed. Commit scope is limited to
-`extract_eod.py`, `test_eod.py` and this source audit.
+`eod/extract.py`, `test_eod.py` and this source audit.

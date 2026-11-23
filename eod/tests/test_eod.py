@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 
 import pandas as pd
-import extract_eod as e
+from eod import extract as e
 
 
 def fixture():
@@ -124,7 +124,7 @@ class Calculations(unittest.TestCase):
             raw['records']['p_' + d.strftime('%Y-%m')] = {
                 'sid': str(d), 'fields': {}, 'points': {'2026-10-14T00:00:00': v}}
         out = e.summarize(raw)
-        self.assertEqual(out['prices']['strips']['Q1_2027']['value'], 23.4444)
+        self.assertEqual(out['prices']['strips']['Q1_2027']['value'], round((10 * 744 + 20 * 672 + 40 * 743) / 2159, 4))
         del raw['records']['p_2027-02']
         self.assertIsNone(e.summarize(raw)['prices']['strips']['Q1_2027']['value'])
 

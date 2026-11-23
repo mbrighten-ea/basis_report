@@ -1,4 +1,4 @@
-﻿"""Small, read-only TTF EOD evidence pack; see EOD_SOURCES.md for source limits."""
+"""Small, read-only TTF EOD evidence pack; see eod/README.md for source limits."""
 import argparse
 from datetime import date, datetime, time, timezone
 import json
@@ -11,11 +11,22 @@ from dotenv import load_dotenv
 import pandas as pd
 import shooju
 
-ROOT = Path(__file__).resolve().parent
+from report_outputs import ROOT, output_path
+
 LONDON = ZoneInfo('Europe/London')
+AMSTERDAM = ZoneInfo('Europe/Amsterdam')
+STRIP_METHOD = 'synthetic delivery-hour-weighted ICE TFM monthly settlements; 06:00 Europe/Amsterdam boundaries'
 EUR = 'teams\\natural_gas\\EUR\\'
 DASH = 'teams\\natural_gas\\EU_dashboard\\'
 QA = 'teams\\ea_qa\\paper_balance\\ttf\\'
+DEALER_PREFIX = 'teams\\ea_qa\\quant_options\\dealers\\TTF\\'
+DEALER = {f'dealer_gamma_m{i}': (DEALER_PREFIX + f'dealer_gamma_exposure_m{i}', 'contracts per euro')
+          for i in range(1, 5)}
+DEALER.update({f'dealer_gamma_{part}': (DEALER_PREFIX + f'dealer_gamma_exposure_{part}_m1', 'contracts per euro')
+               for part in ('downside', 'upside', 'imbalance')})
+DEALER.update({f'dealer_flow_{direction}_{move}':
+              (DEALER_PREFIX + f'dealer_hedging_flow_aggregated\\{direction}_{move}', 'lots')
+              for direction in ('down', 'up') for move in (1, 2, 3, 4, '1sigma')})
 PRICE_PREFIX = r'ice\eodfut\159\Futures\TFM'
 MAINT_PREFIX = EUR + r'daily_NO\NO_maintenance_'
 TERMINALS = {name: ('gassco\\' + name, 'mcm') for name in ('Dunkerque', 'Zeebrugge', 'Emden', 'Dornum')}
@@ -76,7 +87,7 @@ def number(value):
 def local_path(value):
     path = Path(value).resolve()
     if not path.is_relative_to(ROOT):
-        raise ValueError('Output and replay paths must remain inside report_data')
+        raise ValueError('Replay paths must remain inside the repository')
     return path
 
 
@@ -97,7 +108,7 @@ def fetch(conn, sid, cutoff, start, end, intraday=False):
     if points.index.has_duplicates or (not points.empty and
             (points.index.tz is not None or not (points.index == points.index.normalize()).all())):
         raise ValueError('Expected unique, date-labelled observations')
-    record = {'sid': sid, 'fields': result.get('fields', {}),
+    record = {'sid': sid, 'archive_cutoff': cutoff + 'Z', 'fields': result.get('fields', {}),
             'points': {d.isoformat(): float(v) if pd.notna(v) and math.isfinite(float(v)) else None
                        for d, v in points.items()}}
     if original is not None:
@@ -267,7 +278,364 @@ def contracts(trade):
               f'Q{quarter.quarter}_{quarter.year}': pd.date_range(quarter, periods=3, freq='MS')}
     groups.update({('summer_' + str(s.year) if s.month == 4 else f'winter_{s.year}-{s.year + 1}'):
                    pd.date_range(s, periods=6, freq='MS') for s in seasons})
+    for legs in curve_periods(trade).values():
+        groups.update(legs)
     return groups
+
+
+def curve_periods(trade):
+    """Next full Q1 pair, January pair, March pair and summer/winter pair."""
+    trade = pd.Timestamp(trade)
+    january = pd.Timestamp(year=trade.year + 1, month=1, day=1)
+    march = pd.Timestamp(year=trade.year + (trade.month >= 3), month=3, day=1)
+    summer = pd.Timestamp(year=trade.year + (trade.month >= 4), month=4, day=1)
+    return {
+        'Q1-Q2': {f'Q{q}_{january.year}': pd.date_range(january + pd.DateOffset(months=offset), periods=3, freq='MS')
+                  for q, offset in ((1, 0), (2, 3))},
+        'January-March': {d.strftime('%Y-%m'): pd.DatetimeIndex([d])
+                          for d in (january, january + pd.DateOffset(months=2))},
+        'March-April': {d.strftime('%Y-%m'): pd.DatetimeIndex([d])
+                        for d in (march, march + pd.DateOffset(months=1))},
+        'summer-winter': {name: pd.date_range(start, periods=6, freq='MS') for name, start in (
+            (f'summer_{summer.year}', summer),
+            (f'winter_{summer.year}-{summer.year + 1}', summer + pd.DateOffset(months=6)))},
+    }
+
+
+def delivery_hours(month):
+    # Subtract in UTC: same-zone datetime subtraction would ignore DST offset changes.
+    month = pd.Timestamp(month)
+    end = month + pd.offsets.MonthBegin()
+    start_at = datetime.combine(month.date(), time(6), AMSTERDAM).astimezone(timezone.utc)
+    end_at = datetime.combine(end.date(), time(6), AMSTERDAM).astimezone(timezone.utc)
+    return int((end_at - start_at).total_seconds() / 3600)
+
+
+def verified_settlement(record, month):
+    fields = record.get('fields', {})
+    contract = fields.get('contract_obj', {})
+    sid = PRICE_PREFIX + f'\\{month.year}\\{month.month}\\settle_price'
+    return (record.get('sid', '').lower() == sid.lower()
+            and fields.get('source') == 'ICE' and fields.get('code_id') == 'TFM'
+            and fields.get('economic_property_subtype') == 'settlement'
+            and contract.get('id') == r'TFM\Price'
+            and fields.get('unit') in ('eur_MWh', 'usd_MWh')
+            and str(contract.get('contract_date', ''))[:7] == month.strftime('%Y-%m'))
+
+
+def settlement_at(record, session):
+    if session is None:
+        return float('nan')
+    fields = record.get('fields', {})
+    expiration = fields.get('expiration', fields.get('contract_obj', {}).get('expiration_date'))
+    if expiration and pd.Timestamp(expiration).date() < session.date():
+        return float('nan')
+    value = values(record).get(session, float('nan'))
+    return value if pd.notna(value) and math.isfinite(float(value)) else float('nan')
+
+
+def strip_value(records, months, session):
+    weights = [delivery_hours(m) for m in months]
+    return sum(settlement_at(records.get('p_' + m.strftime('%Y-%m'), {'points': {}}), session) * weight
+               for m, weight in zip(months, weights)) / sum(weights)
+
+
+def price_observation(records, months, session, previous=False):
+    keys = ['p_' + m.strftime('%Y-%m') for m in months]
+    weights = [delivery_hours(m) for m in months]
+    missing = [key for key in keys if pd.isna(settlement_at(records.get(key, {'points': {}}), session))]
+    value = strip_value(records, months, session)
+    verified = all(verified_settlement(records.get(k, {}), m) for k, m in zip(keys, months))
+    if missing:
+        status = 'unavailable'
+    elif len(months) > 1:
+        status = 'synthetic_calculated_value'
+    elif verified:
+        status = 'previous_session_official_settlement' if previous else 'verified_official_settlement'
+    else:
+        status = 'unverified_archive_observation'
+    return {'value': number(value), 'status': status,
+            'settlement_date': str(session.date()) if session is not None and not missing else None,
+            'requested_session': str(session.date()) if session is not None else None,
+            'reason': ('comparable session unavailable' if session is None else
+                       'missing settlement: ' + ', '.join(missing)) if missing else None,
+            'inputs_verified': verified, 'sources': keys,
+            'contract_identities': [records.get(k, {}).get('sid') for k in keys],
+            'delivery_months': [m.strftime('%Y-%m') for m in months], 'delivery_hours': weights,
+            'method': STRIP_METHOD if len(months) > 1 else 'direct fixed-month ICE settlement'}
+
+
+def price_leg(records, name, months, trade, bases):
+    observations = [price_observation(records, months, d, previous=i > 0)
+                    for i, d in enumerate([trade, *bases])]
+    current, previous = observations[:2]
+    # Differences use raw prices, not independently rounded leg values.
+    changes = [number(strip_value(records, months, trade) - strip_value(records, months, d))
+               if current['value'] is not None and observation['value'] is not None else None
+               for d, observation in zip(bases, observations[1:])]
+    return {'period': name, 'sources': current['sources'], 'delivery_months': current['delivery_months'],
+            'value': current['value'], 'previous_value': previous['value'], 'change': changes[0],
+            'changes': changes, 'current': current, 'previous': previous, 'method': current['method']}
+
+
+def desk_price_context(raw, front, previous_session):
+    """Compact verified settlement context; unavailable feeds never become estimates."""
+    record = raw['records'].get(front, {'points': {}}) if front else {'points': {}}
+    month = pd.Timestamp(front[2:] + '-01') if front else None
+    cutoff = pd.Timestamp(raw['asof_utc'] + 'Z').tz_convert(LONDON).date()
+
+    def settlement(session, previous=False):
+        item = {'value': None, 'settlement_date': None, 'observed_at': None,
+                'status': 'unavailable', 'source': record.get('sid'),
+                'reason': 'comparable official settlement unavailable at extraction'}
+        if month is None or session is None:
+            return item
+        session = pd.Timestamp(session)
+        # A date-labelled settlement is not a timestamped trade. Neither the
+        # retrieval clock nor midnight on its label establishes an observation time.
+        if (session.tzinfo is not None or session != session.normalize()
+                or session.date() > cutoff or session.date() > date.fromisoformat(raw['report_date'])
+                or (previous and session >= pd.Timestamp(raw['trade_date']))):
+            item['reason'] = 'settlement session is not aligned with report and archive cutoff'
+            return item
+        if not verified_settlement(record, month):
+            item['reason'] = 'fixed-contract ICE settlement identity unverified'
+            return item
+        observation = price_observation(raw['records'], [month], session, previous=previous)
+        if observation['value'] is not None:
+            item.update(value=observation['value'], settlement_date=observation['settlement_date'],
+                        status=observation['status'], reason=None)
+        return item
+
+    return {'contract': front[2:] if front else None, 'unit': 'EUR/MWh',
+            'requested_session': raw['trade_date'],
+            'official_settlement': settlement(raw['trade_date']),
+            'previous_official_settlement': settlement(previous_session, previous=True),
+            'unavailable': {
+                'current_indicative_observation': 'no verified timestamped current-day price feed',
+                'intraday_range': 'no verified current-session high/low feed',
+                'session_sequence': 'no verified timestamped intraday observations; no movement or cause inferred',
+                'historical_milestone': 'no verified rolling front-month history with consistent rolls and coverage'}}
+
+
+def dealer_contracts(day, records):
+    """Expected rolling labels, respecting a verified front contract's expiry."""
+    front = day.to_period('M').start_time + pd.offsets.MonthBegin()
+    record = records.get('p_' + front.strftime('%Y-%m'), {})
+    fields = record.get('fields', {})
+    expiration = fields.get('expiration', fields.get('contract_obj', {}).get('expiration_date'))
+    if verified_settlement(record, front) and expiration and pd.Timestamp(expiration).date() < day.date():
+        front += pd.offsets.MonthBegin()
+    return list(pd.date_range(front, periods=4, freq='MS').strftime('%Y-%m'))
+
+
+def dealer_gamma(raw, positioning, sources, quality):
+    """Bounded, separately dated model observations; no realised-flow inference."""
+    records = raw['records']
+    cutoff = pd.Timestamp(raw['asof_utc'] + 'Z').tz_localize(None)
+    limit = min(pd.Timestamp(raw['report_date']), cutoff.normalize())
+    items, unrounded = {}, {}
+    for key, (sid, unit) in DEALER.items():
+        record = records.get(key, {'points': {}, 'fields': {}})
+        fields = record['fields']
+        flow = key.startswith('dealer_flow_')
+        source = {'sid': sid, 'description': fields.get('description'), 'unit': fields.get('unit'),
+                  'current_tenor': fields.get('current_tenor'), 'underlying_contracts': [],
+                  'state': 'model_estimate', 'frequency': fields.get('frequency'),
+                  'archive_cutoff': record.get('archive_cutoff'), 'snapshot_cutoff': raw['asof_utc'] + 'Z',
+                  'model_vintage': {k: fields.get('api_obj', {}).get(k)
+                                    for k in ('snap_uuid', 'snap_job_uuid', 'snap_shooju_job_id')}}
+        sources[key] = source
+        item = {'source': key, 'value': None, 'unit': unit, 'classification': 'model_estimate',
+                'status': 'unavailable', 'observation_date': None, 'release_date': None,
+                'previous_value': None, 'previous_observation_date': None,
+                'change_previous': None, 'underlying_contracts': []}
+        items[key] = item
+        try:
+            series = values(record)
+            if (series.index.has_duplicates or (not series.empty and
+                    (series.index.tz is not None or not (series.index == series.index.normalize()).all()))):
+                raise ValueError('invalid UTC daily observation labels')
+            if any(series.index > limit):
+                quality['unverified'].append(key + ': observations after report/cutoff excluded')
+            series = series.loc[:limit].dropna()
+            series = series[series.map(math.isfinite)]
+            if series.empty:
+                item['reason'] = 'no observations at or before report/cutoff'
+                quality['missing'].append(key + ': ' + item['reason'])
+                continue
+            day = series.index[-1]
+            item['observation_date'] = day.isoformat() + 'Z'
+            expected = dealer_contracts(day, records)
+            labels = str(fields.get('current_tenor', '')).split(',')
+            tenors = [datetime.strptime(label.strip(), '%b-%y').strftime('%Y-%m') for label in labels]
+            rank = int(key[-1]) if key[-1].isdigit() and not flow else 1
+            wanted = expected if flow else [expected[rank - 1]]
+            if (record.get('sid', '').lower() != sid.lower() or fields.get('unit') != unit
+                    or fields.get('frequency') != 'daily' or fields.get('asset') != 'TTF'
+                    or not fields.get('description') or tenors != wanted):
+                raise ValueError('SID, unit, frequency, asset or current_tenor mismatch')
+            if flow:
+                _, _, direction, move = key.split('_')
+                offset_valid = (fields.get('offset_sigma') == 1 if move == '1sigma' else
+                                fields.get('offset_price') == int(move) and fields.get('unit_price') == 'eur_MWh')
+                if (fields.get('direction') != direction
+                        or 'positive = dealers buy' not in fields['description'].lower()
+                        or not offset_valid):
+                    raise ValueError('scenario size, direction or dealer-flow sign unverified')
+                item['price_move_eur_mwh'] = None if move == '1sigma' else int(move) * (-1 if direction == 'down' else 1)
+                if move == '1sigma':
+                    item['price_move_sigma'] = -1 if direction == 'down' else 1
+            else:
+                rank_label = fields.get('ea_client_additional_fields_obj', {}).get('front_month')
+                if str(rank_label) != str(rank):
+                    raise ValueError('front_month metadata mismatch')
+            if record.get('archive_cutoff') and pd.Timestamp(record['archive_cutoff']) > cutoff.tz_localize('UTC'):
+                raise ValueError('source vintage after extraction cutoff')
+            source['underlying_contracts'] = tenors
+            value = float(series.iloc[-1])
+            unrounded[key] = value
+            item.update(value=number(value), underlying_contracts=tenors,
+                        status='stale' if (limit - day).days > 4 else 'available_in_archive')
+            if flow:
+                item['dealer_action'] = 'buy' if value > 0 else 'sell' if value < 0 else 'flat'
+            else:
+                item['regime'] = 'positive_gamma' if value > 0 else 'negative_gamma' if value < 0 else 'zero_gamma'
+            if item['status'] == 'stale':
+                quality['stale'].append(key + ': observation ' + item['observation_date'])
+            previous = series.iloc[:-1]
+            # A rolling series' current_tenor does not identify older contracts
+            # across a roll. Never turn that boundary into a fixed-contract change.
+            previous = previous[[dealer_contracts(d, records) == expected for d in previous.index]]
+            if not flow:
+                previous = previous.reindex([day - pd.offsets.BDay()]).dropna()
+            if not previous.empty:
+                item.update(previous_value=number(previous.iloc[-1]),
+                            previous_observation_date=previous.index[-1].isoformat() + 'Z',
+                            change_previous=number(value - previous.iloc[-1]))
+            else:
+                quality['missing'].append(key + ': previous comparable model observation unavailable')
+            if not flow:
+                item['daily_change'] = item['change_previous']
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            item.update(status='unverified_metadata', reason=str(exc))
+            quality['unverified'].append(key + ': ' + str(exc))
+
+    def aligned(keys):
+        rows = [items[k] for k in keys]
+        jobs = {sources[k]['model_vintage']['snap_job_uuid'] for k in keys
+                if sources[k]['model_vintage']['snap_job_uuid']}
+        return (all(k in unrounded for k in keys)
+                and len({r['observation_date'] for r in rows}) == 1
+                and len({tuple(r['underlying_contracts']) for r in rows}) == 1
+                and len({sources[k]['archive_cutoff'] for k in keys}) == 1 and len(jobs) <= 1)
+
+    exposures = {f'm{i}': items[f'dealer_gamma_m{i}'] for i in range(1, 5)}
+    components = {part: items['dealer_gamma_' + part] for part in ('downside', 'upside', 'imbalance')}
+    keys = ['dealer_gamma_' + part for part in ('m1', 'downside', 'upside', 'imbalance')]
+    components['validation'] = {'status': 'unavailable', 'downside_plus_upside': None,
+                                'downside_minus_upside': None,
+                                'definition': 'total = downside + upside; imbalance = downside - upside'}
+    if aligned(keys):
+        total, down, up, imbalance = [unrounded[k] for k in keys]
+        valid = math.isclose(down + up, total, abs_tol=1e-4) and math.isclose(down - up, imbalance, abs_tol=1e-4)
+        components['validation'].update(status='validated' if valid else 'failed',
+                                        downside_plus_upside=number(down + up), downside_minus_upside=number(down - up))
+        if not valid:
+            quality['unverified'].append('dealer_gamma: M1 component algebra does not reconcile')
+    else:
+        quality['unverified'].append('dealer_gamma: M1 component dates/contracts/source vintages not aligned')
+
+    scenarios = {key.removeprefix('dealer_flow_'): item for key, item in items.items() if key.startswith('dealer_flow_')}
+    marginal, asymmetry = {}, {}
+    for direction in ('down', 'up'):
+        for move in range(1, 5):
+            key = f'dealer_flow_{direction}_{move}'
+            prior = f'dealer_flow_{direction}_{move - 1}' if move > 1 else None
+            keys = [prior, key] if prior else [key]
+            valid = aligned(keys)
+            value = number(unrounded[key] - (unrounded[prior] if prior else 0)) if valid else None
+            marginal[f'{direction}_{move}'] = {'value': value, 'unit': 'lots', 'sources': keys,
+                'observation_date': items[key]['observation_date'] if valid else None,
+                'status': items[key]['status'] if valid else 'unavailable',
+                'definition': 'cumulative scenario minus preceding EUR1 scenario; first step from zero move'}
+            if not valid:
+                quality['unverified'].append(key + ': marginal inputs missing or not aligned')
+    for move in range(1, 5):
+        keys = [f'dealer_flow_{direction}_{move}' for direction in ('down', 'up')]
+        valid = aligned(keys)
+        down, up = [unrounded.get(k) for k in keys]
+        asymmetry[str(move)] = {'down': items[keys[0]]['value'], 'up': items[keys[1]]['value'],
+            'sources': keys, 'unit': 'lots', 'observation_date': items[keys[0]]['observation_date'] if valid else None,
+            'status': 'aligned_model_estimates' if valid else 'unavailable',
+            'down_minus_up': number(down - up) if valid else None,
+            'abs_down_minus_abs_up': number(abs(down) - abs(up)) if valid else None}
+        if not valid:
+            quality['unverified'].append('dealer_gamma: asymmetry inputs missing or not aligned at EUR' + str(move))
+
+    m1 = exposures['m1']
+    reference = {'value': None, 'unit': 'EUR/MWh', 'contract': None, 'settlement_date': None,
+                 'status': 'unavailable', 'reason': 'matching fixed-contract/date ICE settlement unavailable'}
+    if m1['value'] is not None:
+        contract = m1['underlying_contracts'][0]
+        month = pd.Timestamp(contract + '-01')
+        record = records.get('p_' + contract, {})
+        day = pd.Timestamp(m1['observation_date']).tz_localize(None)
+        reference['contract'] = contract
+        if verified_settlement(record, month):
+            value = number(settlement_at(record, day))
+            if value is not None:
+                reference.update(value=value, settlement_date=str(day.date()), source='p_' + contract,
+                                 status='verified_official_settlement', reason=None)
+        reference['applies_to'] = [k for k, item in items.items() if item['value'] is not None
+                                  and item['observation_date'] == m1['observation_date']
+                                  and item['underlying_contracts'][0] == contract]
+    if reference['value'] is None:
+        quality['missing'].append('dealer_gamma: ' + reference['reason'])
+    dates = {item['observation_date'] for item in items.values() if item['value'] is not None}
+    required = [k for k in DEALER if not k.endswith('1sigma')]
+    complete = all(items[k]['value'] is not None for k in required)
+    cutoffs = {sources[k]['archive_cutoff'] for k in required if items[k]['value'] is not None}
+    jobs = {sources[k]['model_vintage']['snap_job_uuid'] for k in required
+            if items[k]['value'] is not None and sources[k]['model_vintage']['snap_job_uuid']}
+    vintage_aligned = len(cutoffs) <= 1 and len(jobs) <= 1
+    if not vintage_aligned:
+        quality['unverified'].append('dealer_gamma: required source vintages/model jobs differ')
+    if not unrounded:
+        status = 'unavailable'
+    elif not complete:
+        status = 'partial'
+    elif len(dates) != 1:
+        status = 'misaligned'
+    elif any(items[k]['status'] == 'stale' for k in required):
+        status = 'stale'
+    elif not vintage_aligned or components['validation']['status'] != 'validated':
+        status = 'unverified'
+    else:
+        status = 'available_in_archive'
+    cta = positioning['cta']
+    cta_valid = cta['observation_date'] and pd.Timestamp(cta['observation_date']) <= limit
+    quality['unverified'].append('dealer_gamma: calculation/release times and historical tenor metadata unverified; catalogue updated_at is not publication')
+    return {'status': status, 'classification': 'model_estimate',
+            'observation_date': next(iter(dates)) if len(dates) == 1 else None, 'release_date': None,
+            'calculation_time': None, 'value': m1['value'], 'sign': m1.get('regime'), 'price_bands': None,
+            'reason': None if status == 'available_in_archive' else 'see per-input statuses and quality conditions',
+            'contract_exposures': exposures, 'm1_components': components,
+            'hedging_scenarios': scenarios, 'marginal_hedging_flows': marginal, 'flow_asymmetry': asymmetry,
+            'reference_price': reference,
+            'cta_comparison': {'dealer_observation_date': m1['observation_date'],
+                'cta': {**cta, 'value': cta['value'] if cta_valid else None,
+                        'reference_contract': positioning['reference_contract']},
+                'definition': 'separately dated model estimates; no combined flow or common horizon inferred'},
+            'interpretation_constraints': [
+                'Positive conditional flow = dealers buy; negative = dealers sell; lots, M1-M4 IV-weighted.',
+                'Conditional model estimates are not realised dealer activity, market impact or a price floor.',
+                'UTC midnight observation labels are not verified model calculation or release timestamps.',
+                'Changes compare observations in this archive vintage, not verified original-release revisions.',
+                'Gamma daily changes require the preceding weekday; unresolved holidays/gaps stay null.',
+                'CTA positions and projected flows have separate dates/horizons and are not actual trading.',
+                'Reference settlement applies only to listed matching-date contracts; no intraday rebasing.',
+                'Percentage moneyness is not an absolute EUR strike; absolute strike positions are omitted.']}
 
 
 def collect(conn, report, trade, cutoff):
@@ -277,7 +645,7 @@ def collect(conn, report, trade, cutoff):
            'extracted_at': datetime.now(LONDON).isoformat(), 'records': {}, 'errors': {},
            'price_provider': 'ICE TFM settlement'}
     # Avoid key collisions between daily LNG and monthly balance LNG.
-    specs = {**DAILY, **{'balance_' + k: v for k, v in BALANCE.items()}}
+    specs = {**DAILY, **DEALER, **{'balance_' + k: v for k, v in BALANCE.items()}}
     for month in months:
         # Catalogue-verified family and template; metadata validates each returned contract.
         sid = PRICE_PREFIX + f'\\{month.year}\\{month.month}\\settle_price'
@@ -309,6 +677,8 @@ def collect(conn, report, trade, cutoff):
                 # TFM is EUR/MWh per ICE specification 27996665. Shooju's USD
                 # label is a verified metadata error; retain it in the raw fields.
                 record['verified_unit'] = 'eur_MWh'
+            elif key in DEALER:
+                pass  # Preserve metadata for dealer-specific validation and quality reporting.
             elif key == 'active_contract':
                 if fields.get('ea_client_description') != 'TTF CTA active futures contract':
                     raise ValueError('Active contract identity mismatch')
@@ -351,6 +721,8 @@ def summarize(raw):
     sources = {}
     data = {}
     for key, record in records.items():
+        if key in DEALER:
+            continue  # Dealer inputs retain their exact SIDs and model classification below.
         f = record['fields']
         data[key] = values(record)
         sources[key] = {'sid': record['sid'], 'unit': record.get('verified_unit', f.get('unit', 'eur_MWh')),
@@ -471,6 +843,17 @@ def summarize(raw):
                           for d in s.dropna().index if d <= trade))
     prior = [d for d in sessions if d < trade]
     bases = [prior[-1] if prior else None, prior[-5] if len(prior) >= 5 else None]
+    session_gaps = []
+    for i, base in enumerate(bases):
+        if base is None:
+            continue
+        candidates = [d for d in pd.bdate_range(base, trade, inclusive='neither') if d not in sessions]
+        if candidates:
+            session_gaps.extend(str(d.date()) for d in candidates)
+            bases[i] = None
+    session_gaps = sorted(set(session_gaps))
+    if session_gaps:
+        quality['unverified'].append('possible whole-session gaps or exchange holidays: ' + ', '.join(session_gaps))
     price_data = {}
     eligible = []
     for key in sorted(k for k in data if k.startswith('p_')):
@@ -488,30 +871,31 @@ def summarize(raw):
                               'previous_settlement': number(s.get(bases[0], float('nan'))) if bases[0] is not None else None,
                               'previous_settlement_date': str(bases[0].date()) if bases[0] is not None else None,
                               'changes': [number(v - s.get(d, float('nan'))) if d is not None else None for d in bases]}
+        month = pd.Timestamp(key[2:] + '-01')
+        price_data[key[2:]].update(
+            delivery_month=key[2:], contract_identity=records[key]['sid'],
+            current=price_observation(records, [month], trade),
+            previous=price_observation(records, [month], bases[0], previous=True))
         if pd.isna(v) or any(x is None for x in price_data[key[2:]]['changes']):
             quality['missing'].append(key + ': settlement/comparison gap')
     if front is None or data[front].get(trade) is None or pd.isna(data[front].get(trade)):
         quality['missing'].append('front_month: settlement absent on requested trade date')
     if any(d is None for d in bases):
-        quality['missing'].append('price comparison sessions: fewer than five observed sessions')
+        quality['missing'].append('price comparison sessions: insufficient observations or unresolved whole-session gap')
 
     def strip(months):
         keys = ['p_' + m.strftime('%Y-%m') for m in months]
-        out = []
-        weights = [m.days_in_month for m in months]
-        for d in [trade, *bases]:
-            obs = [data.get(k, pd.Series(dtype=float)).get(d, float('nan')) for k in keys]
-            out.append(sum(v * w for v, w in zip(obs, weights)) / sum(weights)
-                       if d is not None and all(pd.notna(v) for v in obs) else float('nan'))
+        out = [strip_value(records, months, d) for d in [trade, *bases]]
         return out, keys
 
     strips = {}
     for name, months in contracts(trade.date()).items():
-        if name == 'nearby':
+        if name == 'nearby' or len(months) == 1:
             continue
         obs, keys = strip(months)
         strips[name] = {'sources': keys, 'value': number(obs[0]),
                         'changes': [number(obs[0] - v) for v in obs[1:]]}
+        strips[name].update(price_leg(records, name, months, trade, bases))
         if any(pd.isna(v) for v in obs):
             quality['missing'].append(name + ': incomplete monthly strip/comparison')
     spreads = {}
@@ -520,6 +904,24 @@ def summarize(raw):
         obs = [data[a].get(d, float('nan')) - data[b].get(d, float('nan')) for d in [trade, *bases]]
         spreads['M1-M2'] = {'sources': [a, b], 'value': number(obs[0]),
                             'changes': [number(obs[0] - v) for v in obs[1:]]}
+    for name, periods in curve_periods(trade).items():
+        legs = [price_leg(records, period, months, trade, bases) for period, months in periods.items()]
+        raw_legs = [strip(months)[0] for months in periods.values()]
+        spread_values = [raw_legs[0][i] - raw_legs[1][i]
+                         if all(leg['current' if i == 0 else 'previous']['value'] is not None for leg in legs)
+                         else float('nan') for i in range(2)]
+        current, previous_spread = spread_values
+        spreads[name] = {'legs': legs, 'sources': [source for leg in legs for source in leg['sources']],
+                         'value': number(current), 'previous_value': number(previous_spread),
+                         'change': number(current - previous_spread), 'unit': 'EUR/MWh',
+                         'status': 'synthetic_calculated_value' if pd.notna(current) else 'unavailable',
+                         'method': 'first leg minus second; fixed delivery months across sessions',
+                         'definition': 'first leg minus second; fixed deliveries across comparison sessions',
+                         'quotation_policy': 'monthly settlements only; no verified direct ICE strip mapping',
+                         'reason': None if pd.notna(current) and pd.notna(previous_spread) else
+                                   'incomplete leg settlements or comparable session unavailable'}
+        if spreads[name]['reason']:
+            quality['missing'].append(name + ': ' + spreads[name]['reason'])
 
     storage = {'inventory': daily('inventory'), 'fill': daily('fill'), 'withdrawal': daily('withdrawal')}
     storage['withdrawal']['definition'] = 'Source-labelled withdrawal; sign/netting unverified; not combined with inventories'
@@ -628,8 +1030,7 @@ def summarize(raw):
         positioning['strategies']['reason'] = 'matched reference contract unavailable'
     if any(row[1] is None or row[2] is None for row in positioning['strategies']['rows']):
         quality['missing'].append('quant strategies: missing contract, point or matching model run/date')
-    positioning['dealer_gamma'] = {'value': None, 'sign': None, 'price_bands': None,
-        'reason': 'market gamma has conflicting units and no verified dealer-side sign, reference contract or price bands'}
+    positioning['dealer_gamma'] = dealer_gamma(raw, positioning, sources, quality)
 
     forecasts = {'approval': 'unverified; archive snapshots are not approved model vintages',
                  'revisions': None, 'months': [], 'snapshot': {}}
@@ -639,6 +1040,18 @@ def summarize(raw):
         ref = 'balance_' + key
         forecasts['snapshot'][key] = {'source': ref, 'values': [number(v) for v in
             data.get(ref, pd.Series(dtype=float)).reindex(months)]}
+        record = records[ref]
+        fields = record['fields']
+        job = fields.get('api_obj', {})
+        retained = key != 'ttf' and selection in ('unchanged_from_previous', 'retained_previous_valid_run')
+        forecasts['snapshot'][key]['provenance'] = {
+            'sid': record['sid'], 'source': fields.get('source'),
+            'model_vintage': {k: job.get(k) for k in ('snap_uuid', 'snap_job_uuid', 'snap_shooju_job_id')},
+            'archive_cutoff': record.get('archive_cutoff') or (None if retained else raw['asof_utc'] + 'Z'),
+            'snapshot_cutoff': (previous['asof_utc'] if retained else raw['asof_utc']) + 'Z',
+            'calculation_date': None, 'publication_at': None, 'release_state': 'unverified_archive',
+            'approval': 'not determined by extractor',
+            'reason': 'archive identity and forecast delivery dates do not establish calculation or release dates'}
         if any(v is None for v in forecasts['snapshot'][key]['values']):
             quality['missing'].append(ref + ': incomplete six-month snapshot')
     carryout_months = [pd.Timestamp(year=report.year + (report.month > m), month=m, day=1)
@@ -646,9 +1059,15 @@ def summarize(raw):
     forecasts['carryout'] = {'source': 'balance_carryout', 'period': 'end of labelled month',
         'values': {d.strftime('%Y-%m'): number(data.get('balance_carryout', pd.Series(dtype=float)).get(d))
                    for d in carryout_months}}
-    forecasts = {'status': 'unverified', 'usable_for_drafting': False, 'revisions': None,
+    forecasts = {'status': 'unverified', 'release_state': 'unverified_archive',
+                 'approval': 'not determined by extractor', 'usable_for_drafting': False, 'revisions': None,
                  'selected_vintage': selected_vintage, 'selection': selection,
                  'checked_at_cutoff': raw['asof_utc'] + 'Z', 'unverified_archive': forecasts}
+    forecasts['desk_context'] = {
+        'status': 'unavailable', 'latest_approved_forecast': None,
+        'previous_approved_forecast': None, 'approved_revision': None,
+        'documented_revision_drivers': None,
+        'reason': 'configured inputs do not establish dated EA publication or approval; archive calculations are quarantined'}
     if not selected_vintage:
         # Partial or mixed model runs are evidence only, never a valid selected view.
         quality['missing'].append('complete coherent EA balance vintage at cutoff')
@@ -688,7 +1107,7 @@ def summarize(raw):
         item['delivery_months'] = [k[2:] for k in item['sources']]
     for item in spreads.values():
         item['contracts'] = [k[2:] for k in item['sources']]
-        item['definition'] = 'first contract minus second; fixed deliveries across comparison sessions'
+        item.setdefault('definition', 'first contract minus second; fixed deliveries across comparison sessions')
     lng = flow('lng')
     lng['nwe5'] = flow('lng_nwe5')
     lng['countries'] = {c: flow('lng_' + c) for c in ('uk', 'be', 'nl', 'fr', 'de')}
@@ -729,7 +1148,11 @@ def summarize(raw):
                        'unit': 'EUR/MWh', 'front_month': front[2:] if front else None,
                        'date': raw['trade_date'], 'comparison_sessions': [str(d.date()) if d is not None else None for d in bases],
                        'change_order': ['previous_session', 'five_sessions'], 'contracts': price_data,
-                       'strips': strips, 'strip_method': 'delivery-day-weighted monthly settlements; not direct quoted quarter/season',
+                       'desk_context': desk_price_context(raw, front, bases[0]),
+                       'session_coverage': {'basis': 'observed settlement dates across retrieved contracts; exchange calendar unavailable',
+                                            'unresolved_weekday_gaps': session_gaps,
+                                            'policy': 'gaps may be holidays; affected comparisons withheld, no session invented'},
+                       'strips': strips, 'strip_method': STRIP_METHOD,
                        'spreads': spreads},
             'physical': {'storage': storage, 'lng': lng, 'norway': norway, 'weather': weather},
             'forecasts': forecasts, 'positioning': positioning, 'sources': sources, 'quality': quality}
@@ -741,12 +1164,12 @@ def main():
     parser.add_argument('--trade-date', type=date.fromisoformat, help='Exact settlement session; default report date')
     parser.add_argument('--as-of', help='Timezone-aware ISO timestamp; default London end of report date, capped at now')
     parser.add_argument('--publication-at', help='Known timezone-aware EOD publication timestamp; caps default as-of')
-    parser.add_argument('--output', required=True, help='JSON path inside repository; existing files are preserved')
+    parser.add_argument('--output', help='JSON path inside outputs/eod/; default is a timestamped file')
     parser.add_argument('--replay', help='Rebuild from saved .snapshot.json without Shooju access')
     parser.add_argument('--previous-snapshot', help='Earlier raw snapshot for vintage checks and quarantined revisions')
     args = parser.parse_args()
     try:
-        output = local_path(args.output)
+        output = output_path('eod', f'eod-{args.report_date}', args.output)
         snapshot = output.with_suffix('.snapshot.json')
         if output == snapshot or output.exists() or (not args.replay and snapshot.exists()):
             raise ValueError('Choose a new output path; outputs/snapshots are never overwritten')

@@ -1,0 +1,353 @@
+{
+  "description": "Actual Shooju reads on 2026-11-09; two observation labels at one archive cutoff, not release vintages.",
+  "records": {
+    "dealer_gamma_exposure_m1": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_gamma_exposure_m1",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "current_tenor": "Dec-26",
+        "unit": "contracts per euro",
+        "lifecycle_stage": "actual",
+        "ea_client_additional_fields_obj": {
+          "category_detail": "ttf",
+          "aspect_detail": "gamma_exposure",
+          "front_month": "1"
+        },
+        "description": "Dealer gamma exposure: total delta change per €1 move in F",
+        "asset": "TTF",
+        "frequency": "daily"
+      },
+      "points": {
+        "2026-11-05T00:00:00": 16.530815572844666,
+        "2026-11-06T00:00:00": -13.549888076925402
+      }
+    },
+    "dealer_gamma_exposure_m2": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_gamma_exposure_m2",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "current_tenor": "Jan-27",
+        "unit": "contracts per euro",
+        "lifecycle_stage": "actual",
+        "ea_client_additional_fields_obj": {
+          "category_detail": "ttf",
+          "aspect_detail": "gamma_exposure",
+          "front_month": "2"
+        },
+        "description": "Dealer gamma exposure: total delta change per €1 move in F",
+        "asset": "TTF",
+        "frequency": "daily"
+      },
+      "points": {
+        "2026-11-05T00:00:00": -94.43518204062379,
+        "2026-11-06T00:00:00": -64.8240284417104
+      }
+    },
+    "dealer_gamma_exposure_m3": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_gamma_exposure_m3",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "current_tenor": "Feb-27",
+        "unit": "contracts per euro",
+        "lifecycle_stage": "actual",
+        "ea_client_additional_fields_obj": {
+          "category_detail": "ttf",
+          "aspect_detail": "gamma_exposure",
+          "front_month": "3"
+        },
+        "description": "Dealer gamma exposure: total delta change per €1 move in F",
+        "asset": "TTF",
+        "frequency": "daily"
+      },
+      "points": {
+        "2026-11-05T00:00:00": 17.17416157628653,
+        "2026-11-06T00:00:00": 29.727501532561682
+      }
+    },
+    "dealer_gamma_exposure_m4": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_gamma_exposure_m4",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "current_tenor": "Mar-27",
+        "unit": "contracts per euro",
+        "lifecycle_stage": "actual",
+        "ea_client_additional_fields_obj": {
+          "category_detail": "ttf",
+          "aspect_detail": "gamma_exposure",
+          "front_month": "4"
+        },
+        "description": "Dealer gamma exposure: total delta change per €1 move in F",
+        "asset": "TTF",
+        "frequency": "daily"
+      },
+      "points": {
+        "2026-11-05T00:00:00": 1.200448848127893,
+        "2026-11-06T00:00:00": 1.9227345691044535
+      }
+    },
+    "dealer_gamma_exposure_downside_m1": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_gamma_exposure_downside_m1",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "lifecycle_stage": "actual",
+        "ea_client_additional_fields_obj": {
+          "category_detail": "ttf",
+          "aspect_detail": "gamma_exposure",
+          "type": "downside",
+          "front_month": "1"
+        },
+        "description": "Dealer gamma exposure, strikes below F: delta change per €1 move in F",
+        "frequency": "daily",
+        "current_tenor": "Dec-26",
+        "api_obj": {
+          "snap_uuid": "EADEA-utils-662,661,660,659,658,657,656,655,654,653,652,651,650,648,647,646,645,644,643-30655594",
+          "snap_shooju_job_id": 30655594,
+          "snap_job_uuid": "EADEA-utils-662,661,660,659,658,657,656,655,654,653,652,651,650,648,647,646,645,644,643"
+        },
+        "unit": "contracts per euro",
+        "asset": "TTF"
+      },
+      "points": {
+        "2026-11-05T00:00:00": -28.372652180496516,
+        "2026-11-06T00:00:00": -42.579813295533135
+      }
+    },
+    "dealer_gamma_exposure_upside_m1": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_gamma_exposure_upside_m1",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "lifecycle_stage": "actual",
+        "ea_client_additional_fields_obj": {
+          "category_detail": "ttf",
+          "aspect_detail": "gamma_exposure",
+          "type": "upside",
+          "front_month": "1"
+        },
+        "description": "Dealer gamma exposure, strikes above F: delta change per €1 move in F",
+        "frequency": "daily",
+        "current_tenor": "Dec-26",
+        "api_obj": {
+          "snap_uuid": "EADEA-utils-662,661,660,659,658,657,656,655,654,653,652,651,650,648,647,646,645,644,643-30655594",
+          "snap_shooju_job_id": 30655594,
+          "snap_job_uuid": "EADEA-utils-662,661,660,659,658,657,656,655,654,653,652,651,650,648,647,646,645,644,643"
+        },
+        "unit": "contracts per euro",
+        "asset": "TTF"
+      },
+      "points": {
+        "2026-11-05T00:00:00": 44.90346775334118,
+        "2026-11-06T00:00:00": 29.029925218607733
+      }
+    },
+    "dealer_gamma_exposure_imbalance_m1": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_gamma_exposure_imbalance_m1",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "current_tenor": "Dec-26",
+        "unit": "contracts per euro",
+        "lifecycle_stage": "actual",
+        "ea_client_additional_fields_obj": {
+          "category_detail": "ttf",
+          "aspect_detail": "gamma_exposure",
+          "type": "imbalance",
+          "front_month": "1"
+        },
+        "description": "Dealer gamma exposure imbalance: downside - upside, contracts per €1 move in F. Negative = dealers resist upside (bearish); positive = dealers resist downside (bullish).",
+        "asset": "TTF",
+        "frequency": "daily"
+      },
+      "points": {
+        "2026-11-05T00:00:00": -73.27611993383769,
+        "2026-11-06T00:00:00": -71.60973851414087
+      }
+    },
+    "dealer_hedging_flow_aggregated\\down_1": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_hedging_flow_aggregated\\down_1",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "lifecycle_stage": "actual",
+        "description": "TTF dealer hedging flow in lots for a €1/MWh fall in M1, positive = dealers buy (M1-M4 IV-weighted sum)",
+        "unit_price": "eur_MWh",
+        "frequency": "daily",
+        "current_tenor": "Dec-26,Jan-27,Feb-27,Mar-27",
+        "offset_price": 1.0,
+        "unit": "lots",
+        "asset": "TTF",
+        "direction": "down"
+      },
+      "points": {
+        "2026-11-05T00:00:00": -66.94902145122659,
+        "2026-11-06T00:00:00": -52.23293022118433
+      }
+    },
+    "dealer_hedging_flow_aggregated\\down_2": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_hedging_flow_aggregated\\down_2",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "lifecycle_stage": "actual",
+        "description": "TTF dealer hedging flow in lots for a €2/MWh fall in M1, positive = dealers buy (M1-M4 IV-weighted sum)",
+        "unit_price": "eur_MWh",
+        "frequency": "daily",
+        "current_tenor": "Dec-26,Jan-27,Feb-27,Mar-27",
+        "offset_price": 2.0,
+        "unit": "lots",
+        "asset": "TTF",
+        "direction": "down"
+      },
+      "points": {
+        "2026-11-05T00:00:00": -141.60612725290827,
+        "2026-11-06T00:00:00": -114.185678597952
+      }
+    },
+    "dealer_hedging_flow_aggregated\\down_3": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_hedging_flow_aggregated\\down_3",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "lifecycle_stage": "actual",
+        "description": "TTF dealer hedging flow in lots for a €3/MWh fall in M1, positive = dealers buy (M1-M4 IV-weighted sum)",
+        "unit_price": "eur_MWh",
+        "frequency": "daily",
+        "current_tenor": "Dec-26,Jan-27,Feb-27,Mar-27",
+        "offset_price": 3.0,
+        "unit": "lots",
+        "asset": "TTF",
+        "direction": "down"
+      },
+      "points": {
+        "2026-11-05T00:00:00": -224.27883926096862,
+        "2026-11-06T00:00:00": -186.17197469123292
+      }
+    },
+    "dealer_hedging_flow_aggregated\\down_4": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_hedging_flow_aggregated\\down_4",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "lifecycle_stage": "actual",
+        "description": "TTF dealer hedging flow in lots for a €4/MWh fall in M1, positive = dealers buy (M1-M4 IV-weighted sum)",
+        "unit_price": "eur_MWh",
+        "frequency": "daily",
+        "current_tenor": "Dec-26,Jan-27,Feb-27,Mar-27",
+        "offset_price": 4.0,
+        "unit": "lots",
+        "asset": "TTF",
+        "direction": "down"
+      },
+      "points": {
+        "2026-11-05T00:00:00": -315.27468649836726,
+        "2026-11-06T00:00:00": -268.4868229316916
+      }
+    },
+    "dealer_hedging_flow_aggregated\\down_1sigma": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_hedging_flow_aggregated\\down_1sigma",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "lifecycle_stage": "actual",
+        "description": "TTF dealer hedging flow in lots for a one-sigma fall in M1 (sigma = 60-day standard deviation of daily M1 settlement price changes), positive = dealers buy (M1-M4 IV-weighted sum)",
+        "offset_sigma": 1,
+        "frequency": "daily",
+        "current_tenor": "Dec-26,Jan-27,Feb-27,Mar-27",
+        "unit": "lots",
+        "asset": "TTF",
+        "direction": "down"
+      },
+      "points": {
+        "2026-11-05T00:00:00": -203.01968433065588,
+        "2026-11-06T00:00:00": -174.5004349286657
+      }
+    },
+    "dealer_hedging_flow_aggregated\\up_1": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_hedging_flow_aggregated\\up_1",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "lifecycle_stage": "actual",
+        "description": "TTF dealer hedging flow in lots for a €1/MWh rise in M1, positive = dealers buy (M1-M4 IV-weighted sum)",
+        "unit_price": "eur_MWh",
+        "frequency": "daily",
+        "current_tenor": "Dec-26,Jan-27,Feb-27,Mar-27",
+        "offset_price": 1.0,
+        "unit": "lots",
+        "asset": "TTF",
+        "direction": "up"
+      },
+      "points": {
+        "2026-11-05T00:00:00": 59.54729672609452,
+        "2026-11-06T00:00:00": 42.8420157861685
+      }
+    },
+    "dealer_hedging_flow_aggregated\\up_2": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_hedging_flow_aggregated\\up_2",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "lifecycle_stage": "actual",
+        "description": "TTF dealer hedging flow in lots for a €2/MWh rise in M1, positive = dealers buy (M1-M4 IV-weighted sum)",
+        "unit_price": "eur_MWh",
+        "frequency": "daily",
+        "current_tenor": "Dec-26,Jan-27,Feb-27,Mar-27",
+        "offset_price": 2.0,
+        "unit": "lots",
+        "asset": "TTF",
+        "direction": "up"
+      },
+      "points": {
+        "2026-11-05T00:00:00": 111.99707989704936,
+        "2026-11-06T00:00:00": 76.63396000981282
+      }
+    },
+    "dealer_hedging_flow_aggregated\\up_3": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_hedging_flow_aggregated\\up_3",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "lifecycle_stage": "actual",
+        "description": "TTF dealer hedging flow in lots for a €3/MWh rise in M1, positive = dealers buy (M1-M4 IV-weighted sum)",
+        "unit_price": "eur_MWh",
+        "frequency": "daily",
+        "current_tenor": "Dec-26,Jan-27,Feb-27,Mar-27",
+        "offset_price": 3.0,
+        "unit": "lots",
+        "asset": "TTF",
+        "direction": "up"
+      },
+      "points": {
+        "2026-11-05T00:00:00": 157.65057495701984,
+        "2026-11-06T00:00:00": 101.72568931598968
+      }
+    },
+    "dealer_hedging_flow_aggregated\\up_4": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_hedging_flow_aggregated\\up_4",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "lifecycle_stage": "actual",
+        "description": "TTF dealer hedging flow in lots for a €4/MWh rise in M1, positive = dealers buy (M1-M4 IV-weighted sum)",
+        "unit_price": "eur_MWh",
+        "frequency": "daily",
+        "current_tenor": "Dec-26,Jan-27,Feb-27,Mar-27",
+        "offset_price": 4.0,
+        "unit": "lots",
+        "asset": "TTF",
+        "direction": "up"
+      },
+      "points": {
+        "2026-11-05T00:00:00": 196.8053146754461,
+        "2026-11-06T00:00:00": 118.47344722883639
+      }
+    },
+    "dealer_hedging_flow_aggregated\\up_1sigma": {
+      "sid": "teams\\ea_qa\\quant_options\\dealers\\TTF\\dealer_hedging_flow_aggregated\\up_1sigma",
+      "archive_cutoff": "2026-11-09T17:45:24Z",
+      "fields": {
+        "lifecycle_stage": "actual",
+        "description": "TTF dealer hedging flow in lots for a one-sigma rise in M1 (sigma = 60-day standard deviation of daily M1 settlement price changes), positive = dealers buy (M1-M4 IV-weighted sum)",
+        "offset_sigma": 1,
+        "frequency": "daily",
+        "current_tenor": "Dec-26,Jan-27,Feb-27,Mar-27",
+        "unit": "lots",
+        "asset": "TTF",
+        "direction": "up"
+      },
+      "points": {
+        "2026-11-05T00:00:00": 146.9500646896527,
+        "2026-11-06T00:00:00": 98.43755490630446
+      }
+    }
+  }
+}
