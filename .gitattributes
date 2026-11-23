@@ -1,0 +1,2 @@
+# Historical source copies are addressed by the hash of their original bytes.
+**/legacy_sources/*.py.txt -text

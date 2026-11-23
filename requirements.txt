@@ -1,0 +1,8 @@
+# Already available in the approved shared environment. Do not install/change it without approval.
+openpyxl>=3.1
+pandas>=2.2
+plotly>=5
+streamlit>=1.65,<2
+# Basis/EOD extraction and optional Norwegian live reads:
+shooju
+python-dotenv

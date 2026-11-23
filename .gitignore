@@ -1,0 +1,12 @@
+# Retired location; remaining excluded browser profiles are not application inputs.
+.agent/
+__pycache__/
+.env
+# Local reference decks, separate from versioned report source.
+/archive_reports/
+outputs/**
+!outputs/**/
+!outputs/**/.gitkeep
+
+# Child-only runtime scratch; source generators must stay outside outputs.
+**/.runtime-*/
