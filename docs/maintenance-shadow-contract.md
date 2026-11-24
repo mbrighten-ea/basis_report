@@ -1,5 +1,89 @@
 # Maintenance research-shadow contract v1
 
+## Standalone maintenance model, provisional contract 0.1
+
+Norway's standalone interface is `norway.maintenance_model.run_model`.
+It calls the existing production maintenance engine with one retained notice
+month and the parsed production workbook. Pass the actual rows, their existing
+diagnostics and the retained forecast evidence together to include the
+operational MTD review. Parsing, retrieval, asset topology and workbook
+registration stay in existing Norway modules. Source interpretation, hours,
+interval merger, binding loss, accounting and the future allowance retain
+their accepted implementations. The exported JSON has no dashboard dependency.
+See the [maintenance-model roadmap](maintenance-model/ROADMAP.md).
+
+```python
+import json
+from pathlib import Path
+
+from norway.maintenance_model import run_model, compare_vintages
+
+earlier = run_model(earlier_snapshot, earlier_book, input_references=earlier_inputs)
+later = run_model(later_snapshot, later_book, input_references=later_inputs)
+revisions = compare_vintages(earlier, later)
+
+# Downstream consumers can instead use the standard library alone.
+bundle = json.loads(Path("outputs/norway_review/maintenance-foundation_20261124-verified/model.json").read_text(encoding="utf-8"))
+latest = bundle["runs"][1]
+assert latest["contract_version"] == "norway-maintenance-model-0.1"
+daily_capacity = [r for r in latest["maintenance_capacity"]
+                  if r["asset"] == "Dvalin" and r["grain"] == "day"]
+```
+
+Each run declares a contract version, engine version, UTC forecast origin,
+origin kind, delivery month, day basis and input references. The replay
+envelope adds a calculation ID and input and code hashes. Delivery intervals
+are start-inclusive and end-exclusive. Read `forecast_origin` separately
+from delivery dates, notice `published_at`, provider storage cut-off,
+retrieval and workbook registration. In a retained-input replay the origin is
+the notice capture's cut-off. Actuals have their own observation cut-off and
+retrieval timestamp. A source upload or publication time
+with no evidence remains unavailable. A replay of retained sources does not
+claim the contract was issued at the source date. Archived provider storage
+vintages describe what was stored at a cut-off. A future archived model
+forecast should also retain its model issue timestamp and exact delivered rows.
+
+| Dataset | Implemented values | Boundary and unsupported values |
+| --- | --- | --- |
+| `maintenance_capacity` | Day and month by canonical asset. Reference technical ceiling, announced unavailable and available capacity. Planned/unplanned shares when the binding interval classification is determinate. Archived provider aggregate appears as `provider_unavailable` at its original scope. | Technical capacity is the retained positive-notice reference where assessed. A verified capture with no active restriction can have zero announced unavailable and an unknown technical ceiling. Expected additions or signed forecast revisions and total expected unavailable capacity remain null by asset. |
+| `physical_supply_impact` | Conditional maintenance-free Q where a physical calculation uses it. Known production loss by selected contribution, including incremental mapped fields and Nyhamna as applicable. Region key `NO:conditional-production` is a defined model scope. `quantified_subset_loss` retains the supported partial ledger when the whole declared scope is unresolved. | Nationally validated loss, aggregate maintenance-free throughput, dated future losses, total all-maintenance production loss and numeric delivery/rerouting effects remain unavailable. The optional `operational_review` carries the existing separately scoped future-period allowance and conditional MTD-continuation outlook. |
+| `maintenance_revisions` | Join matching delivery intervals and statistics across origin pairs for the same delivery month and calendar. Preserve values, coverage and signed changes in rates and volumes. Notice history can identify a publication, a documented dismissal, a revised date or a changed notified range. Where book and notices both change, the replay includes a held-capture workbook sensitivity. | Aggregate vintage pairs carry no asset or event attribution. Leaving the delivery ledger alone does not establish cancellation. Exact early-return or severity attribution needs sufficient timestamp/point provenance. Statistical allowance changes stay distinct from known physical schedule comparisons. |
+| `uncertainty_and_scenarios` | Reserved fields, with null quantiles and scenario probabilities. The central physical case is conditional. | Future scenario paths need joint asset/date dependence. Apply nonlinear binding and network constraints inside each path, then compute means or quantiles of the aggregated paths. Summing marginal quantiles is invalid. |
+
+Each output row declares `asset`, infrastructure `stage`, `grain`,
+delivery interval, `coverage` and `statistic`. Join to the parent run for
+origin and source lineage, then to `assets`, `notices`, `notice_history`
+or `capability_sources` for asset provenance. Values sit under
+`rates_mcm_d`, `volumes_mcm` and `calendar_exposure_mcm`. The last field
+retains the accepted civil-day sum of rates. Elapsed-hour volumes integrate
+the mcm/d rate over actual interval hours divided by 24. These can diverge on
+23- or 25-hour Oslo days. An archived date label with no verified day boundary
+only supports a calendar equivalent. Aggregate future quarterly and seasonal
+volumes using complete, disjoint delivery intervals with compatible bases.
+For a physical gas-day consumer, re-bin from the hourly source intervals only
+after agreeing the actual gas-day boundary. This version exposes Oslo civil
+days and does not claim morning-to-morning Gassled settlement days.
+
+Use stage for filtering and comparing reviewed contributions. Never sum raw
+capacity across fields, plants and exits, or add a plant's standalone effect
+to an overlapping upstream stream. Use the regional row for reconciled
+conditional known loss, joined to its coverage and assumptions. Transport
+and route constraints have their own scope and may have null delivery effects
+alongside a quantified capacity restriction. The outlook and workbook
+forecast are separate values. Applying an output to a balance requires
+accounting for any embedded outage once. No production SID or publication
+contract is assigned in this milestone.
+
+The [representative replay](../outputs/norway_review/maintenance-foundation_20261124-verified/review.md)
+contains the runnable command inputs, worked case, archived comparison,
+forecasting experiment design and verification. To regenerate from the retained
+local inputs, choose a new evidence directory:
+
+```powershell
+& '../.envs/env1.0/python.exe' -X utf8 -B -m norway.analysis.maintenance_model_replay --output outputs/norway_review/maintenance-foundation_<new-run>
+& '../.envs/env1.0/python.exe' -X utf8 -B -m verification.verify_maintenance_foundation outputs/norway_review/maintenance-foundation_<new-run>
+```
+
 ## Current Production workflow (18 November 2026)
 
 The user has authorised the existing Production waterfall to consume the

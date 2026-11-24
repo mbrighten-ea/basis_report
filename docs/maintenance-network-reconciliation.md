@@ -1,5 +1,10 @@
 # Known maintenance: network and workbook reconciliation
 
+The [standalone maintenance model](maintenance-shadow-contract.md#standalone-maintenance-model-provisional-contract-01)
+exposes this workflow's known-loss calculation, asset capacity schedules and
+vintage comparisons to Python consumers. See the [model checkpoint](maintenance-model/STATUS.md)
+for the retained replay and forecasting evidence.
+
 ## 23 November 2026 dashboard follow-up
 
 **Current decision.** The analyst approved D7A for Sleipner notice `2026-378`
