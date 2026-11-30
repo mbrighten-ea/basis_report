@@ -13,6 +13,13 @@ outputs and the handoff ZIP available from Settings. Normal analyse/simulate/exp
 commands use the same engine without a method switch. The guide above contains
 exact launch, replay and test commands.
 
+The original production layout and the two-column Skarv satellite split are
+supported. The split has Alve Nord, Idun Nord and Ørn as separate fields,
+GASSCO mcm/d in HP and cached current-month actuals in HR. It is a guarded
+compatibility patch, not arbitrary column-insertion support. After changing
+the workbook, use **Settings → Reload forecast** to accept the new snapshot;
+ordinary refresh keeps the prior forecast pinned. Excel is never modified.
+
 Schema 1.3 uses actual-minus-forecast for the diagnostic discrepancy and exports
 compact decision evidence by default (`export --diagnostics` retains the full local
 evidence format). The sections below also retain earlier implementation checkpoints.
@@ -83,9 +90,16 @@ The original bytes, rather than a recalculated/saved workbook, define a vintage.
 
 ## Run locally
 
-The native top navigation has **Production**, **Fields**, **Maintenance**, **Flows** and
+The native top navigation has **Production**, **Fields**, **Maintenance** and
 **Reviews**. Open **Settings** for date overrides, workbook paths,
 source timestamps/IDs, hashes, cache policies and validation.
+Reviews is now only saved-scenario loading and ChatGPT JSON exchange; upload
+proposed adjustments, import, select the saved scenario and load it. Inspect the
+result on Production or Fields. Excel remains read-only. The former Flows page
+is not available; its source readers, calculations and legacy history are retained.
+Production focuses on material suggestions and selected fields when present;
+search or **Show all eligible fields** reveals other choices without clearing a
+selection. Technical and historical evidence is generated only when opened.
 Dates normally come from current workbook metadata and complete actuals.
 Current-snapshot field screening allows registration after the last observation
 date; earlier-date overrides retain the historical workbook-vintage restriction.
@@ -122,6 +136,14 @@ Streamlit caches; source/date changes invalidate the applicable keys.
 For developer timings, launch with `NORWAY_PROFILE=1`. The latest rerun's records
 are in Session State `_performance_timings`, with `_performance_context` identifying
 startup, navigation or interaction. No profiling output appears on the dashboard.
+For a browser-free cold/warm check against the saved local inputs, run
+`& '../.envs/env1.0/python.exe' -B report_outputs.py norway -u -m norway.analysis.profile_dashboard`
+from the repository root. This uses offline AppTest: source-request latency and
+browser rendering are not included. Add `--cpu` for a slower diagnostic call
+profile, not a comparable wall-time benchmark. Stage timings distinguish actuals,
+notice-cache reads, maintenance calculation, field construction and chart output.
+Failed/empty notice refreshes cannot replace verified notices for the same cache
+identity; retained captures keep their actual source cutoff and retrieval time.
 Production shows conditional month-end and remaining-days expectations, uncertainty,
 and differences from the workbook in mcm/d. Formula references and source detail are retained in field details and
 the exported bundle. Historical charts use explicit numeric values and date axes.
@@ -293,7 +315,28 @@ adjacent factor gives **7.6943163186 mcm/d**. Supported additive manual inputs a
 verified; operating availability, forward event matches and shared-facility headroom
 remain review requirements. Alternative magnitudes on one field cannot be combined.
 
-Version 1.0 feedback format (replace the run ID with the exported run):
+Preferred dashboard-only feedback format is **1.2**. The ChatGPT analysis export
+includes `adjustment_import_template` with the correct run ID and saved context.
+Copy it and fill the field adjustments; names come from its field registry.
+Values are signed changes to the net monthly-average field forecast in mcm/d,
+not workbook inputs. Group simultaneous field changes in one recommendation.
+
+```json
+{"schema_version":"1.2","run_id":"<exported-run-id>",
+ "context":{"registration_id":"<exported-registration>","reporting_month":"2026-11",
+            "source_hashes":{"production":"<exported-hash>","flows":"<exported-hash>"}},
+ "recommendations":[{"reason":"Field operating evidence",
+   "field_adjustments":[{"field":"DUVA","adjustment_mcm_d":0.25},
+                        {"field":"MARULK","adjustment_mcm_d":-0.1}]}]}
+```
+
+Field identity, duplicates, non-finite values, negative resulting forecasts and
+existing physical/accounting constraints are checked before any proposal is
+saved. An empty adjustment list clears the selection when loaded. Calculation
+uses the immutable dashboard snapshot, not live Excel files. Excel is never
+opened for editing, modified or saved.
+
+Legacy version 1.0 feedback remains supported (replace the run ID with the exported run):
 
 ```json
 {"schema_version":"1.0","run_id":"<exported-run-id>","recommendations":[
@@ -311,6 +354,20 @@ unverified proposals**, preserving the suggested status. Recalculate changes
 locally before deciding or verifying them. Import never attests application or
 submission. The dashboard provides the same explicit import and review actions.
 
+To visualise an import, select it in **Reviews → Saved scenario** and click
+**Load imported scenario**. The loader
+revalidates its saved forecast identity and scenario constraints, recalculates the field
+effects, and replaces the selected production draft in that saved workbook/date
+context. Production's table, totals, charts and waterfall and the Fields charts
+and editors then share those selected changes. Reset clears them normally.
+Legacy destination scenarios remain in the backend history, not this dashboard. Loading does not accept the
+proposal, modify Excel, publish a forecast or fetch newer actuals; incompatible
+sources/controls leave the active draft unchanged. Original Excel files can be
+missing or changed: imports stay bound to their saved snapshot and are not
+transplanted into another baseline. Only legacy `changes[].after` numbers retain
+replacement-input semantics; verified legacy outputs are converted to dashboard
+field selections without requiring an Excel input mapping in the current engine.
+
 ## Modules and verification evidence
 
 | Module | Responsibility |
@@ -325,8 +382,8 @@ submission. The dashboard provides the same explicit import and review actions.
 | `norway/history.py` | One SQLite store, immutable runs/proposals, append-only decisions/policy approvals |
 | `norway/review.py` | Shared analysis, validation, handoff and manual-change comparison |
 | `norway/__main__.py` | CLI |
-| `norway/dashboard.py` | Native three-page Streamlit entry point and source-change warnings |
-| `norway/production_page.py`, `flows_page.py`, `reviews_page.py` | Compact analysis, allocation sandbox and review/JSON exchange |
+| `norway/dashboard.py` | Native four-page Streamlit entry point and source-change warnings |
+| `norway/production_page.py`, `fields_page.py`, `maintenance_page.py`, `reviews_page.py` | Production workbench, field evidence, maintenance and JSON exchange |
 | `norway/ui.py`, `ui_session.py` | Shared styling, Settings and explicit-only UI data operations |
 
 Checked 19 October 2026 against the supplied local reference files:

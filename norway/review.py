@@ -79,7 +79,8 @@ def validate(books, month):
     pr = month_row(books['production'], production.SHEET, 'E', month)
     fr = month_row(books['flows'], 'Forecasts', 'D', month)
     p, f = books['production'], books['flows']
-    baseline = cell(p, production.SHEET, f'HN{pr}')
+    forecast_cell = production.forecast_address(p, pr)
+    baseline = cell(p, production.SHEET, forecast_cell)
     flow_input = cell(f, 'Forecasts', f'E{fr}')
     days = calendar.monthrange(int(month[:4]), int(month[5:7]))[1]
     warnings = []
@@ -89,7 +90,7 @@ def validate(books, month):
         warnings.append('Production workbook total differs from flows input')
     day_checks = {'production': cell(p, production.SHEET, f'D{pr}') == days,
                   'flows': cell(f, 'Forecasts', f'B{fr}') == days}
-    volume_checks = {'production': abs(cell(p, production.SHEET, f'HM{pr}') - baseline * days / 1000) <= 1e-8,
+    volume_checks = {'production': abs(cell(p, production.SHEET, production.column(p, 'HM')+str(pr)) - baseline * days / 1000) <= 1e-8,
                      'flows': abs(cell(f, 'Forecasts', f'F{fr}') - flow_input * days / 1000) <= 1e-8}
     errors = []
     missing_caches = []
@@ -102,10 +103,10 @@ def validate(books, month):
                     errors.append({'workbook': role, 'cell': f'{sn}!{address}', 'error': 'Cached Shooju retrieval error text'})
                 if c['formula'] and c['value'] is None:
                     missing_caches.append(f'{role}:{sn}!{address}')
-    formula = cell(p, production.SHEET, f'HN{pr}', True) or ''
+    formula = cell(p, production.SHEET, forecast_cell, True) or ''
     anomaly = len(re.findall(r'\bEB' + str(pr) + r'\b', formula)) == 2
     if anomaly:
-        warnings.append(f'Formula anomaly: {production.SHEET}!HN{pr} subtracts EB{pr} twice (cached EB={cell(p, production.SHEET, f"EB{pr}")})')
+        warnings.append(f'Formula anomaly: {production.SHEET}!{forecast_cell} subtracts EB{pr} twice (cached EB={cell(p, production.SHEET, f"EB{pr}")})')
     if errors:
         warnings.append(f'{len(errors)} workbook cached Excel errors; inspect relevant paths before use')
     if missing_caches:
@@ -136,10 +137,10 @@ def _analyse(state, month, as_of=None, registration=None, live=False, force=Fals
         if not daily:
             raise ValueError('No complete cached daily Tracking observations for this reporting month/as-of')
         actual = sum(r['total'] for r in daily) / len(daily)
-        forecast = cell(p, production.SHEET, f'HN{pr}')
+        forecast = cell(p, production.SHEET, production.forecast_address(p, pr))
         diagnostics = production.diagnostics(forecast, actual, month, [r['date'] for r in daily])
         diagnostics['review_as_of'] = as_of
-        hp = cell(p, production.SHEET, f'HP{pr}')
+        hp = cell(p, production.SHEET, production.actuals_address(p, pr))
         diagnostics['workbook_hp_cache_mcm_d'] = hp
         diagnostics['hp_matches_reconstructed_mtd'] = production.numeric(hp) and abs(hp - actual) <= 1e-8
         from . import mtd_reconciliation

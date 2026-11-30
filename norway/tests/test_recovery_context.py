@@ -26,8 +26,11 @@ class MTDContextTests(unittest.TestCase):
     def test_same_workbook_hashes_do_not_reuse_an_old_calculation_identity(self):
         from norway.workbooks import ROOT
         with temporary_directory('norway') as folder:
+            # A calculated bundle always records its workbook sources; the
+            # same-bytes comparison requires them.
             bundle={'code_version':{'files_sha256':{'review.py':'old'}},'reporting_month':'2026-10',
-                'requested_as_of':'2026-10-29','registration_id':'original'}
+                'requested_as_of':'2026-10-29','registration_id':'original',
+                'sources':{'production':{'sha256':'unchanged'},'flows':{'sha256':'unchanged'}}}
             hashes={'production':'unchanged','flows':'unchanged'}
             with patch('norway.ui_session.digest',return_value='unchanged'), \
                 patch('norway.review.code_version',return_value={'files_sha256':{'review.py':'new'}}), \

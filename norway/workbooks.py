@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import posixpath
 import re
+import uuid
 import streamlit as st
 from zipfile import BadZipFile, ZipFile
 from xml.etree import ElementTree as ET
@@ -14,6 +15,7 @@ from . import performance
 from openpyxl.formula.translate import Translator
 from openpyxl.styles.numbers import BUILTIN_FORMATS, is_date_format
 from openpyxl.utils.datetime import from_excel, CALENDAR_MAC_1904
+from openpyxl.utils import column_index_from_string, get_column_letter
 
 PARSER_VERSION = 'ooxml-1'
 NS = {'s': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
@@ -48,6 +50,32 @@ def write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('x', encoding='utf-8') as stream:
         stream.write(encoded)
+
+
+def publish_json(path, value):
+    """Append-only, all-or-nothing write for content-keyed caches.
+
+    Large entries take seconds to write, so another session must never see a
+    partial file: write a uniquely named sibling, then rename it into place.
+    Rename refuses to replace an existing entry; an identical key means an
+    identical result, so the earlier entry is kept. A failed write (disk,
+    permissions) only loses the reuse, never the calculated result.
+    """
+    path = Path(path)
+    temporary = path.with_name(f'{path.name}.{uuid.uuid4().hex}.partial')
+    try:
+        write_json(temporary, value)
+        temporary.rename(path)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+
+
+def read_saved_json(path):
+    """Return a saved cache entry, or None when absent or unreadable."""
+    try:
+        return json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
 
 
 @st.cache_data(show_spinner=False, max_entries=2)
@@ -170,8 +198,25 @@ def cell(book, sheet, address, formula=False):
     return book['sheets'].get(sheet, {}).get(address, {}).get('formula' if formula else 'value')
 
 
+def production_column(book, column):
+    """Support the original layout and the two-column Skarv satellite split."""
+    sheet = 'Production mcm_d'
+    forecast_header = cell(book, sheet, 'HN23')
+    if forecast_header in (None, 'GASSCO mcm/d'):
+        return column
+    expected = {'GN23': 'ALVE NORD', 'GO23': 'IDUN NORD', 'GP23': 'ØRN',
+                'HD23': 'TROLL', 'HI23': 'TOTAL mcm/d',
+                'HP23': 'GASSCO mcm/d', 'HR23': 'Current month'}
+    if not all(cell(book, sheet, address) == value for address, value in expected.items()):
+        raise ValueError('Unsupported production workbook column layout')
+    index = column_index_from_string(column)
+    return get_column_letter(index + 2) if index >= column_index_from_string('GO') else column
+
+
 def month_row(book, sheet, column, month):
     anchor = {'Production mcm_d': 'HN', 'Forecasts': 'E', 'maintenance': 'B'}.get(sheet)
+    if sheet == 'Production mcm_d':
+        anchor = production_column(book, anchor)
     matches = [int(a[len(column):]) for a, c in book['sheets'][sheet].items()
                if re.fullmatch(column + r'\d+', a) and isinstance(c['value'], str)
                and c['value'][:10] == month[:7] + '-01'

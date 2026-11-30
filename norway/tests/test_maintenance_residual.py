@@ -182,11 +182,19 @@ class MaintenanceResidualTests(unittest.TestCase):
             policies.append(sources.network_allowed())
             return history if policies[-1] else {'samples':[]}
         session={}
+        # Field actuals are a separate provider read with their own tests; stub
+        # them so this test isolates the national horizon and history reads.
+        field_reads=[]
+        def field_context(session,state,bundle,force=False):
+            field_reads.append(force);return bundle
         with patch('norway.production_actuals.session_actuals',return_value=result),\
+                patch('norway.field_actuals.context',side_effect=field_context),\
                 patch('norway.maintenance.historical_forecast_data',side_effect=read),sources.read_policy(True):
             updated,_=ui_session.actuals_context(session,'unused isolated path',bundle)
             for _ in range(3):updated,_=ui_session.actuals_context(session,'unused isolated path',updated)
         self.assertEqual(policies,[False,True])
+        self.assertTrue(field_reads)
+        self.assertFalse(any(field_reads))  # navigation never forces a field refresh
         self.assertEqual(len(session['actuals_risk_attempts']),1)
 
 

@@ -59,9 +59,10 @@ def simulate(book, row, changes, fields=None, deductions=None):
         else:
             raise Unverified('Unsupported production driver; investigate before quantification')
     after = production.downstream(book, row, overrides)
+    forecast_cell = production.forecast_address(book, row)
     predicted.update({f'{production.SHEET}!{a}': v for a, v in {**after, **overrides}.items()})
     return {'kind': 'production', 'changes': inputs, 'predicted_cells': predicted,
-        'gassco_mcm_d': after[f'HN{row}'], 'gassco_change_mcm_d': after[f'HN{row}'] - baseline['recalculated'][f'HN{row}'],
+        'gassco_mcm_d': after[forecast_cell], 'gassco_change_mcm_d': after[forecast_cell] - baseline['recalculated'][forecast_cell],
         'verification': 'conditional current-month driver, field and downstream arithmetic verified; source/calibration caches frozen',
         'operational_feasibility': 'requires analyst investigation; no independently confirmed remaining-month deliverability',
         'status': 'proposed', 'applied': False, 'published': False}

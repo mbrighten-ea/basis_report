@@ -18,7 +18,7 @@ def implementation_identity():
     names=('case_review','field_case_adapter','field_construction','field_knowledge','field_maintenance',
         'field_allocation','field_scenarios','review_methods','candidates','candidate_rules','candidate_options',
         'production','formulas','profiles','maintenance','forecast','maintenance_forecast','flows','observation_quality',
-        'known_maintenance','workbook_calendar','site_impacts','field_ranges','net_field_scenarios')
+        'known_maintenance','workbook_calendar','site_impacts','field_ranges','net_field_scenarios','field_actuals','workbooks')
     paths=[Path(__file__).parent/(name+'.py') for name in names]
     return _implementation(tuple((str(p),p.stat().st_size,p.stat().st_mtime_ns) for p in paths))
 
@@ -37,8 +37,9 @@ def scope(bundle):
 
 
 def maintenance_identity(bundle):
-    return hashlib.sha256(json.dumps({k:bundle['maintenance'].get(k) for k in
-        ('field_maintenance','events','operating_history','site_impact','workbook_calendar','requested_vintage_cutoff')},sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps({**{k:bundle['maintenance'].get(k) for k in
+        ('field_maintenance','events','operating_history','site_impact','workbook_calendar','requested_vintage_cutoff')},
+        'field_actuals':((bundle.get('field_actuals') or {}).get('data') or {}).get('sources')},sort_keys=True).encode()).hexdigest()
 
 
 def activate(bundle,books,method=METHOD,config=None,knowledge=None):
@@ -57,7 +58,7 @@ def activate(bundle,books,method=METHOD,config=None,knowledge=None):
         'as_of':bundle['requested_as_of'],'source_hashes':{k:v['sha256'] for k,v in bundle['sources'].items()},
         'maintenance_identity':maintenance_id,'implementation_identity':code}
     result=field_case_adapter.analyse(books['production'],bundle['validation']['production_row'],
-        bundle['production']['diagnostics'],fields,bundle['maintenance'],context,config,knowledge)
+        bundle['production']['diagnostics'],fields,{**bundle['maintenance'],'field_actuals':bundle.get('field_actuals')},context,config,knowledge)
     result['method'].update(implementation_identity=code,maintenance_identity=maintenance_id)
     base=exportable(bundle)
     return {**base,'configuration':{**base.get('configuration',{}),'field_method':result['method']},

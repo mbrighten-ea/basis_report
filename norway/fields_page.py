@@ -96,7 +96,7 @@ def adjustment_editor(field,model,bundle,books,options,package):
             value=float(initial_delta),step=.01,format='%.16g' if manual else '%.3g',
             key='_field_detail_change_'+key,
             on_change=signed_input_changed,args=(key,),
-            help='Signed Excel change to this full-month forecast. Automatic values display three significant figures; Apply retains their full precision. Typed values remain exact. Positive raises production; negative lowers it.')
+            help='Signed dashboard change to this full-month forecast. Positive raises production; negative lowers it. Display rounding never changes the applied value.')
         alternatives=['Manual signed change']+(['Lower bound'] if low is not None else [])+(['Upper bound'] if high is not None else [])
         alternative=st.selectbox('Field alternative',alternatives,key='_field_detail_alternative_'+key,
             help=('Conditional forecast range: '+number(low)+' to '+number(high)+' mcm/d. ' if low is not None and high is not None else
@@ -109,7 +109,7 @@ def adjustment_editor(field,model,bundle,books,options,package):
         active=model.get('active_fields',{}).get(column)
         choice=model['field_choices'][column]
         if production.numeric(active) and choice.get('optional_allocation') and not choice.get('edited'):
-            st.caption('Active change was selected using Fill remainder.')
+            st.caption('Active change uses an optional field scenario.')
         applied=production.numeric(active) and abs(value-active)<1e-10
         st.caption('Applied '+number(active-base,True)+' mcm/d' if applied else
             'Preview · not applied'+(' (active '+number(active-base,True)+' mcm/d)' if production.numeric(active) else ''))

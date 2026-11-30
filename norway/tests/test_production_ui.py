@@ -174,10 +174,10 @@ def test_accepted_capture_field_edit_refresh_navigation_and_reset():
 
     def assert_display(change):
         assert not app.exception, list(app.exception)
-        metrics = {m.label: m.value for m in app.metric}
-        assert [m.label for m in app.metric] == ['Workbook forecast', 'Actual MTD', ui.MAINTENANCE_OUTLOOK_LABEL, ui.FIELD_SCENARIO_LABEL]
-        assert metrics['Workbook forecast'] == f'{original:.2f} mcm/d'
-        assert metrics[ui.FIELD_SCENARIO_LABEL] == f'{original + change:.2f} mcm/d'
+        headline = [m.value for m in app.markdown if m.value.startswith('Workbook forecast **')]
+        assert headline == [' · '.join(label + ' **' + ui.analytical_number(value) + ' mcm/d**' for label, value in (
+            ('Workbook forecast', original), ('Actual MTD', diagnostics['actual_mtd_mcm_d']),
+            (ui.FIELD_SCENARIO_LABEL, original + change)))]
         figures = [json.loads(item.proto.spec) for item in app.get('plotly_chart')]
         bridge = next(f['layout']['meta'] for f in figures if 'review_steps' in f.get('layout', {}).get('meta', {}))
         production = next(f for f in figures if any(t.get('name') == 'Daily production' for t in f['data']))
@@ -187,19 +187,24 @@ def test_accepted_capture_field_edit_refresh_navigation_and_reset():
         if change:
             assert traces[ui.FIELD_SCENARIO_LABEL]['y'] == pytest.approx([original + change] * 2)
         assert bridge['selected_mcm_d'] == pytest.approx(change, abs=1e-10)
-        assert bridge['conditional_outlook_mcm_d'] == pytest.approx(326.84647557189544)
-        assert bridge['target_mcm_d'] == pytest.approx(-.5641182526141564)
-        assert bridge['residual_mcm_d'] == pytest.approx(bridge['target_mcm_d'] - change)
-        assert bridge['bridge_final_mcm_d'] - original == pytest.approx(bridge['residual_mcm_d'])
-        assert any('Unquantified maintenance risks excluded' in caption.value for caption in app.caption)
+        # The 9 Nov capture has no saved notice capture for its 6 Nov cutoff, so
+        # known maintenance is undetermined. The superseded -0.564 mcm/d came from
+        # the pre-workflow bridge; the target is deliberately not forced.
+        assert bridge['conditional_outlook_mcm_d'] is None
+        assert bridge['target_mcm_d'] is None
+        assert bridge['residual_mcm_d'] is None
+        assert bridge['bridge_final_mcm_d'] is None
+        assert any(w.value.startswith('Maintenance notices unavailable for this period') for w in app.warning)
         summary=app.get_by_key('selected_adjustment_totals')
         text='\n'.join(item.value for item in summary.markdown)
-        assert f'Selected total **{bridge["selected_mcm_d"]:+.3g} mcm/d**' in text
-        assert f'{ui.RESIDUAL_LABEL} **{bridge["residual_mcm_d"]:+.3g} mcm/d**' in text
+        assert 'Selected total **' + ui.analytical_number(bridge['selected_mcm_d'], True) + ' mcm/d**' in text
+        assert f'{ui.RESIDUAL_LABEL} **Unavailable**' in text
         selected_fields=app.session_state['scenario_drafts'][app.session_state['active_draft_scope']]['simulation']['field_assumptions']
         if selected_fields:
-            for row in sorted(selected_fields,key=lambda r:-abs(r['change_mcm_d']))[:5]:
-                assert row['field'].title()+f': **{row["change_mcm_d"]:+.3g} mcm/d**' in text
+            # Per-field lines were removed from this summary on 26 Nov (duplicated
+            # the field table); the total must still equal the selected fields.
+            assert sum(row['change_mcm_d'] for row in selected_fields) == pytest.approx(bridge['selected_mcm_d'])
+            assert not any(row['field'].title()+': **' in text for row in selected_fields)
         else:
             assert any('No fields selected' in caption.value for caption in summary.caption)
         assert [m.value for m in app.markdown].count('### Forecast review') == 1
@@ -208,7 +213,7 @@ def test_accepted_capture_field_edit_refresh_navigation_and_reset():
         assert not app.get_by_key('production_outlook_panel').caption
         maintenance_panel=app.get_by_key('maintenance_outlook_panel')
         assert not maintenance_panel.caption
-        assert [b.label for b in maintenance_panel.button] == ['Refresh maintenance','Adjust assumptions']
+        assert [b.label for b in maintenance_panel.button] == ['Retry maintenance forecast','Adjust assumptions']
         assert not app.get_by_key('forecast_bridge_panel').caption
         assert len([b for b in app.button if b.label=='Reset']) == 1
         current = app.session_state['review_bundle']
@@ -238,31 +243,36 @@ def test_accepted_capture_field_edit_refresh_navigation_and_reset():
     controls = deepcopy(ui.MAINTENANCE_DEFAULTS)
     # Real navigation/page rendering and callbacks, with fixed input captures at
     # the provider boundary. This is a state test, not a live refresh claim.
-    for page in ('fields', 'maintenance', 'flows', 'reviews', 'production'):
+    for page in ('fields', 'maintenance', 'reviews', 'production'):
         app.switch_page(f'../{page}_page.py').run()
         assert not app.exception, list(app.exception)
         if page=='fields':
             column=next(f['column'] for f in bundle['production']['field_registry'] if f['field'].casefold()=='duva')
             next(w for w in app.selectbox if w.label=='Field').select(column).run()
             assert any(m.value=='**Recommendation evidence**' for m in app.markdown)
+            # Technical details compute only when opened (26 Nov simplification).
+            assert not app.json
+            app.session_state['field_evidence']=True
+            app.run()
             details=json.loads(app.json[0].value)
             assert details['recommendation']['column']==column
             current=app.session_state['_review_context'][1]
             assert details['record']==next(f['case_review'] for f in current['production']['field_registry'] if f['column']==column)
             assert 'explanation' in details and 'selection_policy' in details
+            app.session_state['field_evidence']=False
             assert model['active_fields']==selected
     assert_display(change)
     assert model['active_fields'] == selected
     next(b for b in app.button if b.label == 'Refresh actuals').click().run()
     assert app.session_state['_replay_actuals_refreshes'] == 1
     assert_display(change)
-    next(b for b in app.button if b.label == 'Refresh maintenance').click().run()
+    next(b for b in app.button if b.label == 'Retry maintenance forecast').click().run()
     assert app.session_state['_replay_maintenance_refreshes'] == 1
     assert_display(change)
     assert model['active_fields'] == selected
     assert ui.MAINTENANCE_DEFAULTS == controls
-    next(b for b in app.button if b.label=='Fill remainder').click().run()
-    assert_display(model['simulation']['gassco_change_mcm_d'])
+    # With no target there is no remainder to fill.
+    assert next(b for b in app.button if b.label=='Fill remainder').disabled
     next(b for b in app.button if b.label == 'Reset').click().run()
     assert_display(0.)
     assert not model['active_fields']

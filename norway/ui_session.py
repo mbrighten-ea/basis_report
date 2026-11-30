@@ -177,6 +177,7 @@ def source_revision(state):
     return hashlib.sha256(json.dumps(entries,separators=(',',':')).encode()).hexdigest()
 
 
+@performance.timed('actuals.context')
 def actuals_context(session, state, bundle, *, force=False):
     """Actuals-only refresh: never ingest Excel, refresh events, or write runs."""
     from . import production_actuals, maintenance, sources, workbook_calendar
@@ -226,6 +227,9 @@ def actuals_context(session, state, bundle, *, force=False):
                     production_actuals.advance_assumptions(controls, bundle['production']['diagnostics'],
                         refreshed['production']['diagnostics'])
         bundle = refreshed
+    if (snapshot or production_actuals.NATIONAL_SOURCE is not None) and not bundle.get('actuals_replay'):
+        from . import field_actuals
+        bundle=field_actuals.context(session,state,bundle,force=force)
     return bundle, result
 
 
@@ -321,25 +325,40 @@ def reopen_scenario(state, identifier):
     """Explicitly return to a draft's source/date context; never transplant it."""
     from . import candidates, flows, review_methods
     proposal, original = history.proposal(state,identifier)
+    if proposal['kind']=='imported':
+        context=proposal.get('input_validation',{}).get('context')
+        if 'field_adjustments' in proposal:
+            checked=history.validate_field_import(state,original,proposal['field_adjustments'],context)
+        else:
+            checked=history.validate_import(state,original,
+                [{'cell':change['cell'],'after':change['after']} for change in proposal.get('changes',[])],context)
+        if not checked['verified']:
+            raise ValueError('Imported proposal has no verifiable workbook context; export and import a new review')
+        proposal={**proposal,**checked['scenario']}
+        if proposal['kind']=='production' and 'field_adjustments' not in proposal:
+            proposal['field_workspace']={'field_choices':{
+                field['column']:{'include':True,'edited':True,'excluded':False,
+                    'forecast':proposal['predicted_cells'][field['cell']],
+                    'workbook_mcm_d':field['cached_mcm_d']}
+                for field in original['production']['field_registry'] if field['cell'] in proposal['predicted_cells']}}
     with opened(state,original['registration_id']) as (_,books):
         method=proposal.get('field_method',original.get('production',{}).get('field_method',{'id':'legacy'}))
         # This function is called only by explicit reapplication. Saved source
         # and maintenance captures remain the evidence origin. Retired method
         # outputs are readable records, never calculators or current targets.
         bundle=review_methods.activate(original,books)
-        if proposal['kind']=='production':
+        if proposal['kind'] in ('production','no-change'):
             from . import field_scenarios
             options=field_scenarios.catalogue(bundle['production']['candidates'])
             model={'simulation':proposal}
             field_scenarios.restore_choices(model,bundle,options)
             scenario=field_scenarios.simulate_choices(bundle,books,model['field_choices'],options)
-            if proposal.get('field_workspace'):
-                scenario['field_workspace']=field_scenarios.workspace_export(model)
+            scenario['field_workspace']=field_scenarios.workspace_export(model)
             if proposal.get('maintenance_scenario'):
                 scenario['maintenance_scenario']=proposal['maintenance_scenario']
             scenario['historical_method']=method
         elif proposal['kind']=='flows':
-            scenario=flows.simulate(books['flows'],bundle['validation']['flows_row'],proposal['controls'])
+            scenario={'kind':'flows',**flows.simulate(books['flows'],bundle['validation']['flows_row'],proposal['controls'])}
         else:
             scenario=dict(proposal)
     bundle = {**bundle, 'actuals_replay':True}

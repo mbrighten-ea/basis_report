@@ -53,7 +53,8 @@ class SessionTests(unittest.TestCase):
         daily = [{'date': day, 'actual_mcm_d': 330} for day in dates]
         expectation = forecast.month_end(d, daily)
         fig = ui.production_chart(daily, expectation, 320)
-        self.assertEqual(fig.layout.height, 320)
+        # Paired plots share the 340px height accepted in the 26 Nov simplification.
+        self.assertEqual(fig.layout.height, 340)
         self.assertEqual(fig.data[0].line.color, '#0A1728')
         self.assertEqual(fig.data[1].line.color, ui.BLUE)
         self.assertEqual(fig.data[1].name, 'MTD average')

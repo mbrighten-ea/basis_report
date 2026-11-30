@@ -213,7 +213,7 @@ def analyse(book,row,diagnostics,fields,evidence,context,config=None,knowledge=N
     asof=diagnostics.get('review_as_of',diagnostics['data_as_of']); month=asof[:7]
     fields=construction.components(book,row,fields)
     curated={f['column']:field_knowledge.applicable(f['field'],asof,facts) for f in fields}
-    sources,coverage=construction.source_evidence(book,month,asof,fields,curated)
+    sources,coverage=construction.source_evidence(book,month,asof,fields,curated,evidence.get('field_actuals'))
     aggregate_limitation=None
     try:
         coefficients=construction.aggregate_coefficients(book,row,[f['column'] for f in fields])

@@ -352,7 +352,16 @@ def attach(bundle, snapshot, *, maintenance_history=None):
         raise ValueError('Actuals snapshot content mismatch')
     if snapshot['month'] != bundle['reporting_month']:
         raise ValueError('No matching workbook forecast for actuals month')
-    result = deepcopy(bundle)
+    # Copy only the branches changed below. The field registry and field reviews
+    # (~100 MB of the bundle) are shared read-only with the input; deep-copying
+    # them took several seconds per actuals refresh without changing any output.
+    result = {**bundle, 'production': dict(bundle['production']),
+              'maintenance': deepcopy(bundle['maintenance'])}
+    for key in ('mtd_reconciliation', 'operating_assumptions'):
+        if key in result['production']:
+            result['production'][key] = deepcopy(result['production'][key])
+    if 'warnings' in result:
+        result['warnings'] = list(result['warnings'])
     daily = deepcopy(snapshot['observations'])
     d = production.diagnostics(bundle['production']['diagnostics']['forecast_mcm_d'],
         sum(r['actual_mcm_d'] for r in daily) / len(daily), snapshot['month'], [r['date'] for r in daily])
@@ -369,7 +378,7 @@ def attach(bundle, snapshot, *, maintenance_history=None):
                 if numeric(comparison.get('workbook_cached_mcm_d')) else None,
             matched_dashboard_mcm_d=d['actual_mtd_mcm_d'] if same_window else None,
             matched_workbook_mcm_d=original.get('matched_workbook_mcm_d') if same_window else None,
-            notice='Workbook HP is a frozen cache; the independent actuals snapshot has its own dates and vintage.')
+            notice='Workbook actual MTD is a frozen cache; the independent actuals snapshot has its own dates and vintage.')
         if original.get('tracking_actuals'):
             from .mtd_reconciliation import tracking_assessment
             comparison['tracking_actuals']=tracking_assessment(original['tracking_actuals']['workbook_observations'],daily)

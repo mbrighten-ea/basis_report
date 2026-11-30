@@ -2,7 +2,7 @@
 
 **Status:** Agreed analytical and interface design. Implementation must be checked against the current repository; this document does not certify that the code already complies.
 
-**Scope:** `gas-reporting/norway`, primarily the Production, Fields and Maintenance views. The Norwegian Flows forecast is outside this specification.
+**Scope:** `gas-reporting/norway`: Production, Fields, Maintenance and Reviews. The Flows page was removed at the analyst's request on 26 November 2026. Its read-only workbook inputs, accounting and saved history remain supported in the backend.
 
 ## 1. Purpose and operating decision
 
@@ -10,7 +10,7 @@ The dashboard helps an analyst decide **whether to adjust the monthly Norwegian 
 
 The Excel workbook is the baseline. It forecasts **monthly-average production (mcm/d)** using field-level depletion curves, operating assumptions, production profiles and maintenance assumptions already incorporated in the workbook. **Excel does not provide an authoritative dated daily production forecast.** Do not create a synthetic daily Excel forecast or compare actuals with an invented daily Excel expectation.
 
-Workbook mapping: use **HN (GASSCO mcm/d)** on the matching dated production row for the forecast and field-model adjustments. **HP (Current month) is cached actual MTD**, never the forecast or an editable adjustment target. Compare actuals over identical completed dates; HP's source window, frozen Tracking dates and live Shooju dates can differ. Retain and disclose capture revisions rather than relabelling them as forecast changes.
+Workbook mapping: use **GASSCO mcm/d** on the matching dated production row for the forecast and field-model adjustments. This is **HN** in the original layout and **HP** in the verified two-column Skarv satellite-split layout. **Current month** is cached actual MTD (**HP** originally, **HR** after the split), never the forecast or an editable adjustment target. The compatibility adapter verifies the split's field and aggregate headers before using shifted columns. Compare actuals over identical completed dates; the workbook actuals source window, frozen Tracking dates and live Shooju dates can differ. Retain and disclose capture revisions rather than relabelling them as forecast changes.
 
 At each review, the analyst considers the latest actual MTD production, the forecast effect of known maintenance and an existing background estimate of future unannounced maintenance. The dashboard estimates the remaining national deviation, identifies reasonable field changes and shows the residual after selected changes. The analyst decides what, if anything, to change **manually in Excel**.
 
@@ -22,6 +22,14 @@ At each review, the analyst considers the latest actual MTD production, the fore
 4. **Estimate future unplanned maintenance.** Use the existing historical estimator for expected future events not yet announced. Distinguish this additional allowance from known and already observed maintenance.
 5. **Calculate the provisional national adjustment target.** Combine the current deviation and the two maintenance effects, using consistent monthly-average units and signs.
 6. **Inspect and select field changes.** Identify fields whose Excel assumptions offer reasonable scope for upward or downward adjustment, considering recent behaviour, decline/depletion, historical ranges, maintenance and operating context. Update scenario totals and the residual immediately. The analyst applies any final changes in Excel outside the dashboard.
+
+**JSON scenarios:** Imported proposals can specify named fields and signed
+monthly-average `adjustment_mcm_d` values (feedback schema 1.2), without Excel
+cell references or input mappings. Loading maps them into the same dashboard
+field choices, tables, totals, charts and waterfall as manual dashboard edits.
+The unchanged baseline is the saved immutable forecast snapshot; original Excel
+files need not be present. Explicit context/hash and existing field constraints
+remain mandatory. Imports never edit, save or publish Excel workbooks.
 
 ## 3. Authoritative six-component waterfall
 
@@ -99,7 +107,7 @@ Present the decision in this order, with compact controls and readable units.
 
 ### Summary and two top charts
 
-A small summary displays the review month/as-of date, **Excel monthly forecast**, **actual MTD average** and **current deviation**.
+A compact context line displays the review month/as-of date once. A single numerical summary shows **workbook monthly forecast**, **actual MTD average** and **workbook with selected fields**, without a KPI grid. The waterfall supplies the current deviation and maintenance effects.
 
 **Left: Production outlook** (primary, wider chart). Display:
 
@@ -133,6 +141,16 @@ Place the **six-component waterfall** beneath the top charts, followed by a comp
 
 The field table should offer concise reasons, plausible adjustment ranges, an inspectable view of field history and assumptions, and an understandable **monthly-average national effect** for each selected workbook input change. Avoid lengthy raw metadata on the main page. The Fields page provides deeper evidence; the Maintenance page provides event detail.
 
+### Simplified workbench (approved 26 November 2026)
+
+- Keep four top-level pages: Production, Fields, Maintenance and Reviews; no Flows route.
+- Reviews contains saved-scenario selection/loading and JSON export/upload/import only. Remove manual Excel attestations, decision forms, proposal/history tables and raw evidence panels from this page. Preserve stored history and the evidence export.
+- Default Production field rows focus on material independent suggestions and active selections when these exist. Search and Show all eligible fields expose other adjustments; filtering never clears hidden selections.
+- Keep the two top charts, six-component waterfall and reversible field controls. Remove repeated selected-field lists, decorative chart borders and repeated source narration. Retain material incomplete-input and conditional-assumption warnings.
+- Load technical field evidence, Production sources and historical maintenance exhibits only when their disclosure is opened. Build ChatGPT evidence only on export, not on every Reviews visit.
+- Use concise labels, approximately three significant figures and continuous lines without ordinary point markers. Preserve precise editable values, trace meanings, source distinctions and accounting.
+- AppTest and chart/data inspection verify interactions and calculations; browser layout and narrow-screen behaviour await analyst review.
+
 ## 5. Field adjustment principles
 
 The goal is to **reduce the expected monthly forecast deviation by changing field assumptions wherever there is reasonable scope**, not to attribute every national deviation to a known field event.
@@ -144,13 +162,40 @@ The goal is to **reduce the expected monthly forecast deviation by changing fiel
 - The analyst may choose only some recommendations or leave a non-zero residual. A zero residual does not validate the individual adjustments.
 - Preserve the Excel workbook as the authoritative editable forecast; dashboard scenarios are reversible and read-only with respect to Excel.
 
+### Independent suggestions and optional residual scenario (approved 26 November 2026)
+
+The primary field suggestion is a reasonable **field-based** adjustment, not a
+share of the national residual. Its sign and size do not change when the target
+is missing, zero, smaller or in the opposite direction. Ranges remain inspectable
+without a complete national adjustment. Missing targets and residuals remain unknown.
+
+In addition to specific construction/operating corrections, consistent reported
+production can support a conditional one-month net adjustment without proving a
+workbook error. Require the latest reported month, the three-month median and at
+least two contiguous robust trend windows to lie on the same side of the workbook.
+Use the nearest median/trend reference, only within the last six reported levels
+and with the latest report no more than three months old. Overlapping windows
+are corroborating descriptions, not independent observations. Workbook estimates
+do not establish this recommendation. Retain recovery/decline judgements already
+supported by the field evidence, seasonal programmes, explicit current maintenance,
+existing manual judgements, specialised models and unresolved scopes. Existing
+physical and remaining-volume checks still apply.
+
+A separate, labelled **Residual scenario (optional)** may size changes against the
+national target. Try larger adjustments first within existing evidence tiers,
+retain the 0.05 mcm/d minimum automated field change and allow an open residual.
+Do not populate the primary Suggested change or unselected draft values from this
+scenario. Neither suggestions nor scenarios are selected or written to Excel automatically.
+The optional preview uses the current selected fields and exclusions, exactly as
+the Fill remainder action does; unselected independent suggestions are not pins.
+
 ## 6. Data and implementation boundaries
 
 - Reuse the current workbook readers, established actual-production feeds, known-maintenance logic, historical unplanned-maintenance estimator and field analysis wherever suitable. This spec does not authorise replacing accepted methodologies.
 - Keep observations, estimates, historical model expectations and analyst-selected scenario changes identifiable. Respect actual observation dates, review as-of date, frequency and units. Do not silently treat missing production as zero.
 - Check whether scheduled maintenance is already reflected in relevant workbook assumptions and in the current MTD condition; avoid numerical double-counting. Preserve existing quantifiable event-loss and overlap rules rather than converting Gassco capacity one-for-one into production loss.
 - Do not introduce a daily workbook forecast, extra waterfall component, automatic forecast acceptance, new optimisation or additional forecasting model without an agreed change to this specification.
-- Prefer simple, traceable Python and the existing Streamlit architecture. Preserve existing pages, controls and Flows functionality. Do not change the source Excel workbooks.
+- Prefer simple, traceable Python and the existing Streamlit architecture. Preserve backend accounting and the core review controls within the simplified four-page workflow above. Do not change the source Excel workbooks.
 - Normal in-scope defects may be fixed directly. A consequential change to accepted calculations or an unresolved failed acceptance check must be surfaced for an explicit analyst decision; do not silently relax the requirement.
 
 ## 7. Acceptance checks

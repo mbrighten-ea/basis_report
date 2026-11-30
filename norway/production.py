@@ -7,11 +7,23 @@ import re
 from openpyxl.utils import get_column_letter
 
 from .formulas import Unverified, addresses, evaluate, references, tree
-from .workbooks import cell
+from .workbooks import cell, production_column as column
 from .policy import VERSION as POLICY_VERSION
 
 SHEET = 'Production mcm_d'
 AGGREGATES = ('H', 'HB', 'HC', 'HD', 'HE', 'HF', 'HG', 'HH', 'GY', 'HN', 'HM')
+
+
+def aggregate_columns(book):
+    return tuple(column(book, aggregate) for aggregate in AGGREGATES)
+
+
+def forecast_address(book, row):
+    return column(book, 'HN') + str(row)
+
+
+def actuals_address(book, row):
+    return column(book, 'HP') + str(row)
 
 
 def numeric(value):
@@ -22,7 +34,7 @@ def downstream(book, row, overrides=None, *, include_publication=True):
     """Recalculate only aggregate paths; field and source caches are explicit boundaries."""
     overrides = overrides or {}
     memo, visiting = {}, set()
-    owned = {f'{c}{row}' for c in AGGREGATES}
+    owned = {f'{c}{row}' for c in aggregate_columns(book)}
     def resolve(sheet, address):
         if sheet == SHEET and address in overrides:
             return overrides[address]
@@ -48,7 +60,7 @@ def downstream(book, row, overrides=None, *, include_publication=True):
     outputs = {a: resolve(SHEET, a) for a in owned}
     # Publication fields are inspected and calculated without executing submission UDFs.
     for i in (range(236, 254) if include_publication else ()):  # IB:IS
-        address = f'{get_column_letter(i)}{row}'
+        address = f'{column(book, get_column_letter(i))}{row}'
         formula = cell(book, SHEET, address, True)
         if formula:
             outputs[address] = evaluate(tree(formula), resolve, SHEET)
@@ -84,17 +96,18 @@ def field_columns(book, row):
             for cells in rows:
                 for a in cells:
                     column = re.sub(r'\d+', '', a)
-                    if column in AGGREGATES:
+                    if column in aggregate_columns(book):
                         walk(a)
                     elif re.search(r'\d+$', a)[0] == str(row) and column not in ('D', 'E'):
                         found.add(column)
-    walk(f'HG{row}')
-    walk(f'HN{row}')
+    walk(f'{column(book, "HG")}{row}')
+    walk(forecast_address(book, row))
     return sorted(found, key=lambda c: (len(c), c))
 
 
 def registry(book, row):
     check = aggregate_check(book, row)
+    forecast_cell = forecast_address(book, row)
     result = []
     columns = field_columns(book, row)
     # A cached derived component must not become an independent control alongside
@@ -171,15 +184,15 @@ def registry(book, row):
                     raise Unverified('Field or downstream baseline does not reconcile')
                 changed = downstream(book, row, {address: cached + 1})
                 baseline = check['recalculated']
-                sensitivity = changed[f'HN{row}'] - baseline[f'HN{row}']
-                probes = {str(delta): downstream(book, row, {address: cached + delta})[f'HN{row}'] - baseline[f'HN{row}']
+                sensitivity = changed[forecast_cell] - baseline[forecast_cell]
+                probes = {str(delta): downstream(book, row, {address: cached + delta})[forecast_cell] - baseline[forecast_cell]
                           for delta in (-.5, .5, 2.)}
                 record.update(verification='conditional downstream arithmetic verified; source and history caches frozen',
                               independently_verified=False, field_recalculated_mcm_d=recalculated,
-                              sensitivity_mcm_d_per_unit=changed[f'HN{row}'] - baseline[f'HN{row}'],
+                              sensitivity_mcm_d_per_unit=sensitivity,
                               sensitivity_probes=probes,
                               locally_linear=all(abs(value - float(delta) * sensitivity) < 1e-8 for delta, value in probes.items()),
-                              affects_gassco=abs(changed[f'HN{row}'] - baseline[f'HN{row}']) > 1e-8,
+                              affects_gassco=abs(sensitivity) > 1e-8,
                               dependency_path=[{'cell': f'{SHEET}!{a}', 'formula': cell(book, SHEET, a, True)}
                                                for a in baseline if abs(changed[a] - baseline[a]) > 1e-8],
                               impact_scope='current month and mapped publication cells only; future formula propagation unverified')
@@ -213,7 +226,7 @@ def simulate(book, row, column, manual_value, field_registry=None):
             'before': entry['manual_component_mcm_d'], 'after': manual_value}],
             'predicted_cells': {**{f'{SHEET}!{a}': v for a, v in after.items()}, f'{SHEET}!{address}': field_value},
             'effects': {a: after[a] - v for a, v in before.items() if abs(after[a] - v) > 1e-10},
-            'gassco_mcm_d': after[f'HN{row}'], 'field_mcm_d': field_value,
+            'gassco_mcm_d': after[forecast_address(book, row)], 'field_mcm_d': field_value,
             'verification': entry['verification'], 'operational_feasibility': entry['operational_feasibility'],
             'status': 'proposed', 'applied': False, 'published': False}
 

@@ -58,7 +58,19 @@ def review_metadata(bundle):
     month=date.fromisoformat(bundle['reporting_month']+'-01').strftime('%B %Y')
     cutoff=date.fromisoformat(d['data_as_of']).strftime('%d %b')
     origin='Shooju' if bundle.get('actuals_snapshot') else 'workbook Tracking'
-    return f'{month} · Actuals through {cutoff} ({origin}) · Workbook saved {forecast_date}'
+    return f'{month} · Actuals through {cutoff} ({origin}) · Workbook saved {forecast_date}'+maintenance_vintage(bundle)
+
+
+def maintenance_vintage(bundle):
+    """Short notice-capture vintage; a retained capture after a failure is flagged."""
+    source=(bundle.get('maintenance_workflow') or {}).get('source_context') or {}
+    retrieved=source.get('maintenance_retrieved_at')
+    if not bundle.get('maintenance_workflow'):
+        return ''
+    if not retrieved:
+        return ' · Maintenance notices unavailable'
+    stamp=datetime.fromisoformat(retrieved).strftime('%d %b %H:%M UTC')
+    return ' · Maintenance notices '+stamp+(' (retained; refresh failed)' if source.get('maintenance_fallback') else '')
 
 
 def production_period_note(bundle):
@@ -603,7 +615,7 @@ def table(rows, height=None, significant_figures=False, **kwargs):
 
 
 def chart_style(fig, height=360, unit='mcm/d'):
-    fig.update_layout(height=height, margin=dict(l=12, r=18, t=35, b=85), template='plotly_white',
+    fig.update_layout(height=height, margin=dict(l=12, r=18, t=16, b=68), template='plotly_white',
         yaxis_title=unit, hovermode='x unified', hoverlabel=dict(bgcolor='white', font_color=NAVY),
         legend=dict(orientation='h', y=-.12, x=0, yanchor='top', font=dict(size=12), tracegroupgap=4),
         font=dict(color=NAVY, size=12), xaxis=dict(type='date', tickformat='%d %b', nticks=6,
@@ -613,12 +625,10 @@ def chart_style(fig, height=360, unit='mcm/d'):
 
 
 def outlook_chart_style(fig, unit='mcm/d'):
-    """A fixed 224px plot area; wrapping legends use the reserved bottom margin."""
+    """Align the paired plots while allowing their legends to wrap below."""
     chart_style(fig,340,unit)
-    fig.update_layout(margin=dict(l=56,r=16,t=24,b=92,autoexpand=False),
-        legend=dict(y=-.18,font=dict(size=11)))
-    fig.update_xaxes(automargin=False)
-    fig.update_yaxes(automargin=False)
+    fig.update_layout(margin=dict(l=56,r=16,t=16,b=76),
+        legend=dict(y=-.15,font=dict(size=12)))
     return fig
 
 
@@ -723,7 +733,8 @@ def production_chart(daily, expectation, workbook_rate, independent_outlook=None
     x=pd.to_datetime([r['date'] for r in rows])
     fig=go.Figure()
     fig.add_trace(go.Scatter(x=x,y=[r['actual_mcm_d'] for r in rows],name='Daily production',
-        mode='lines+markers',line=dict(color=NAVY,width=2.5),marker=dict(size=5),connectgaps=False,
+        mode='lines' if sum(numeric(row['actual_mcm_d']) for row in rows)>1 else 'markers',
+        line=dict(color=NAVY,width=2.5),marker=dict(size=5),connectgaps=False,
         hovertemplate='%{x|%d %b}: %{y:.3~g} mcm/d<br>Observed daily production<extra></extra>'))
     fig.add_trace(go.Scatter(x=x,y=[r['mtd_average_mcm_d'] for r in rows],name='MTD average',
         mode='lines',line=dict(color=BLUE,width=2.5),connectgaps=False,
@@ -837,8 +848,8 @@ def workflow_maintenance_chart(bundle, bridge):
         fig.add_annotation(x=0,y=1,xref='paper',yref='paper',xanchor='left',showarrow=False,
             text=allowance_label+': unavailable',font=dict(size=12,color=NAVY))
     fig.add_vline(x=cutoff,line_dash='dot',line_color=NAVY)
-    chart_style(fig,360,unit='Estimated production loss (mcm/d)')
-    fig.update_layout(hovermode='x unified',legend=dict(orientation='h',y=-.25),
+    outlook_chart_style(fig,unit='Production loss (mcm/d)')
+    fig.update_layout(hovermode='x unified',
         meta={'known_profile_mcm_d':profile,'actuals_cutoff':cutoff,
               'unknown_remaining_loss_mcm_d':loss,'known_complete':account['complete_known_adjustment']})
     fig.update_yaxes(rangemode='tozero')

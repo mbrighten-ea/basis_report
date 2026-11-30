@@ -149,7 +149,7 @@ def reconstruct(book, row, evidence, monthly_forecast):
             for delta in ((-.01, .01) if any(abs(v)>1e-10 for v in changes.values()) else ()):
                 after = production.downstream(book, row,
                     {field['column']+str(row): field['net_forecast_mcm_d']+delta}, include_publication=False)
-                if abs(after['HN'+str(row)]-base['HN'+str(row)]-delta) > 1e-8:
+                if abs(after[production.forecast_address(book,row)]-base[production.forecast_address(book,row)]-delta) > 1e-8:
                     raise ValueError('Net field does not have a unique +1 national contribution')
             for day, value in changes.items():
                 daily[day] += value
@@ -235,7 +235,7 @@ def indirect_profiles(book, row, evidence, profiles, dates):
             if not used_source:raise ValueError('Matched source not used by the active helper formula')
             base=production.downstream(book,row,include_publication=False)
             after=production.downstream(book,row,{column+str(row):field['cached_mcm_d']+.01},include_publication=False)
-            if abs(after['HN'+str(row)]-base['HN'+str(row)]-.01)>1e-8:
+            if abs(after[production.forecast_address(book,row)]-base[production.forecast_address(book,row)]-.01)>1e-8:
                 raise ValueError('Indirect field does not have unique +1 national accounting')
             mean=statistics.mean(net)
             record.update(quantified=True,source_cells=sorted(used_source|set(trace)),formula_trace=trace,

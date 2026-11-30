@@ -184,7 +184,7 @@ class WorkbookRefreshTests(unittest.TestCase):
             app.session_state['scenario_drafts']={'stale-source':{'fields':{'J':99.}}}
             self.books=fixture(last=22,field=7.,uk=6.)
             self.write()
-            app.switch_page('flows_page.py').run(timeout=60)
+            app.switch_page('reviews_page.py').run(timeout=60)
             self.assertFalse(app.exception,list(app.exception))
             self.assertEqual(app.session_state['review_bundle']['registration_id'],first['registration_id'])
             self.assertTrue(any('remains pinned' in w.value for w in app.warning))
@@ -199,8 +199,8 @@ class WorkbookRefreshTests(unittest.TestCase):
             app.switch_page('maintenance_page.py').run(timeout=60)
             self.assertEqual(app.session_state['review_bundle']['registration_id'],new['registration_id'])
             app.switch_page('production_page.py').run(timeout=60)
-            self.assertTrue(any(m.label=='Workbook forecast' and m.value=='15.5 mcm/d' for m in app.metric))
-            self.assertTrue(any(m.label=='Adjusted forecast' and m.value=='15.5 mcm/d' for m in app.metric))
+            self.assertTrue(any('Workbook forecast **15.5 mcm/d**' in item.value for item in app.markdown))
+            self.assertTrue(any('Workbook with selected fields **15.5 mcm/d**' in item.value for item in app.markdown))
             active=app.session_state['scenario_drafts'][app.session_state['active_draft_scope']]
             self.assertFalse(active['active_fields'])
             self.assertEqual(active['simulation']['gassco_change_mcm_d'],0.)

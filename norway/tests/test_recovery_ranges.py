@@ -91,7 +91,7 @@ class RecoveryDecisionTests(unittest.TestCase):
         self.assertEqual(r['decision']['suggested_change_mcm_d'],0.)
         self.assertLess(ranges['down']['change_mcm_d'],0.)
         self.assertGreater(ranges['up']['change_mcm_d'],0.)
-        for target in (-2.,0.,2.):
+        for target in (None,-2.,0.,2.):
             first=field_allocation.rank([e[0]],[r],{'J':o},target)
             self.assertEqual(first,field_allocation.rank([e[0]],[r],{'J':o},target))
             self.assertEqual(r,original)
@@ -142,7 +142,7 @@ class ChartAndTextTests(unittest.TestCase):
         e=recovery_example();r,o=with_controls(e)
         fig=field_evidence.monthly_chart(e[0],'2026-10',r,9.,package_value=9.)
         traces={t.name:t for t in fig.data}
-        provisional=traces['Estimated actuals']
+        provisional=traces['Workbook estimates']
         self.assertEqual(str(provisional.x[0])[:7],'2026-08')
         self.assertEqual(str(provisional.x[-1])[:7],'2026-09')
         self.assertEqual(provisional.line.dash,'dash')

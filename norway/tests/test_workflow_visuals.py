@@ -91,9 +91,10 @@ class WorkflowVisualTests(unittest.TestCase):
         self.assertFalse(any(t.yaxis=='y2' for t in fig.data))
         chart = ui.production_chart(self.daily,forecast.month_end(self.d,self.daily),self.d['forecast_mcm_d'])
         self.assertEqual([t.name for t in chart.data],['Daily production','MTD average','Workbook forecast','Required remaining rate'])
+        # Paired plots share one plot area (340px, accepted 26 Nov simplification);
+        # the fixed 224px/no-autoexpand layout was retired so legends can wrap.
         for f in (chart,fig):
-            self.assertEqual(f.layout.height-f.layout.margin.t-f.layout.margin.b,224)
-            self.assertFalse(f.layout.margin.autoexpand)
+            self.assertEqual(f.layout.height-f.layout.margin.t-f.layout.margin.b,248)
 
     def test_capacity_chart_preserves_missing_known_days_and_missing_risk(self):
         estimate={'new_unplanned':{'supported':True,'central_remaining_mcm_d':3.}}

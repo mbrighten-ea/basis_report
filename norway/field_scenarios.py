@@ -12,10 +12,22 @@ def _method_bundle(registration,month,as_of,run_id,method,version,config_id,know
     return review_methods.activate(_bundle,_books,method)
 
 
+@performance.timed('fields.method_bundle')
 def method_bundle(bundle,books,method=review_methods.METHOD):
     if method!=review_methods.METHOD: raise ValueError('Legacy recommendations are retired')
+    current=review_methods.identity(bundle)
+    configuration=case_review.configuration_identity()
+    knowledge=field_knowledge.identity()
+    implementation=review_methods.implementation_identity()
+    maintenance=review_methods.maintenance_identity(bundle)
+    if (current.get('id')==method and current.get('version')==case_review.VERSION
+            and current.get('configuration_identity')==configuration
+            and current.get('knowledge_identity')==knowledge
+            and current.get('implementation_identity')==implementation
+            and current.get('maintenance_identity')==maintenance):
+        return bundle
     return _method_bundle(bundle['registration_id'],bundle['reporting_month'],bundle['requested_as_of'],
-        bundle['run_id'],method,case_review.VERSION,case_review.configuration_identity(),field_knowledge.identity(),review_methods.implementation_identity(),review_methods.maintenance_identity(bundle),bundle,books)
+        bundle['run_id'],method,case_review.VERSION,configuration,knowledge,implementation,maintenance,bundle,books)
 
 
 @st.cache_data(show_spinner=False, max_entries=256)
@@ -56,6 +68,7 @@ def _calculate_package(_bundle,_books,target,pinned,excluded,context=None,*,incl
     ranked,inventory=field_allocation.rank(_bundle['production']['field_registry'],_bundle['production']['field_reviews'],options,target)
     withheld = not production.numeric(target) or bool(context and not context.get('automatic_balancing_allowed', True))
     usable = [r for r in ranked if r['priority'] <= 2] if withheld else ranked
+    usable=sorted(usable,key=lambda case:(case['priority'],-abs(case['suggested_change_mcm_d']),case['ranking_key']))
     package=(field_allocation.allocate(usable,target,simulate,dict(pinned),excluded) if production.numeric(target) else
         {'target_mcm_d':None,'recommended_total_mcm_d':pinned_effect,'remaining_mcm_d':None,'complete':False,
          'selected_forecasts':dict(pinned),'allocations':{},'optional_balancing_total_mcm_d':0.,
@@ -73,6 +86,7 @@ def _calculate_package(_bundle,_books,target,pinned,excluded,context=None,*,incl
             'recommendation_at_endpoint':True,'stages':[]}
     package['recommendation_context'] = context or {}
     package['optional_balancing_withheld'] = withheld
+    package['scenario_order']=[{'column':case['column'],'case_id':case['case_id']} for case in usable]
     package['withheld_cases'] = [r for r in ranked if r not in usable]
     reconciliation=_bundle['production'].get('mtd_reconciliation',{})
     package['mtd_reconciliation_explained']=reconciliation.get('explained')
@@ -138,16 +152,18 @@ def baseline(bundle):
 
 def prepare(model, options, package=None):
     choices=model.setdefault('field_choices',{})
-    independent=(package or {}).get('independent_forecasts',{})
+    suggestions=(package or {}).get('independent_forecasts',{})
     for column,option in options.items():
         e=option['field_evaluations'][0]; bounds=e['adjustment_range']
-        suggested=independent.get(column,e['existing_forecast_mcm_d'] if package is not None else e['proposed_output_mcm_d'])
+        suggested=suggestions.get(column,e['existing_forecast_mcm_d'] if package is not None else e['proposed_output_mcm_d'])
         high=bounds.get('maximum_forecast_mcm_d')
         if not production.numeric(suggested) or suggested<bounds.get('minimum_forecast_mcm_d',0.) or high is not None and suggested>high:
             suggested=e['existing_forecast_mcm_d']
-        choice=choices.setdefault(column,{'include':False,'forecast':suggested,'edited':False,'excluded':False})
+        choice=choices.setdefault(column,{'include':False,'forecast':suggested,'edited':False,'excluded':False,
+            'optional_allocation':False})
         if package is not None and not any(choice.get(key) for key in ('include','edited','excluded')):
             choice['forecast']=suggested
+            choice['optional_allocation']=False
         baseline=e['existing_forecast_mcm_d']
         original=choice.setdefault('workbook_mcm_d',baseline)
         if abs(original-baseline)>1e-8:
@@ -156,16 +172,22 @@ def prepare(model, options, package=None):
     return choices
 
 
+def residual_package(model,bundle,books,package):
+    if package.get('optional_balancing_withheld') or not production.numeric(package.get('target_mcm_d')):
+        return package
+    pinned={col:choice['forecast'] for col,choice in model['field_choices'].items() if choice['include']}
+    excluded=[col for col,choice in model['field_choices'].items() if choice.get('excluded') and col not in pinned]
+    return _calculate_package(bundle,books,package['target_mcm_d'],pinned,excluded,
+        package.get('recommendation_context'),include_independent=False)
+
+
 def use_recommended(model,bundle,books,options,package,fill=False):
     prepare(model,options,package)
     if fill:
         if package.get('optional_balancing_withheld') or not production.numeric(package.get('target_mcm_d')):
             return
-        pinned={col:c['forecast'] for col,c in model['field_choices'].items() if c['include']}
-        excluded=[col for col,c in model['field_choices'].items() if c.get('excluded') and col not in pinned]
         try:
-            package=_calculate_package(bundle,books,package['target_mcm_d'],pinned,excluded,
-                package.get('recommendation_context'),include_independent=False)
+            package=residual_package(model,bundle,books,package)
         except (ValueError,TypeError,KeyError) as exc:
             model['field_error']=str(exc)
             return
@@ -299,8 +321,14 @@ def restore_choices(model, bundle, options):
         return
     selected = {}
     for change in saved['changes']:
-        match = next(((column, option) for column, option in options.items() if executable(option)
-            and (option.get('changes') or option.get('excel_mapping',{}).get('changes'))[0]['cell'] == change['cell']), None)
+        match = None
+        for column, option in options.items():
+            if not executable(option):
+                continue
+            controls = option.get('changes') or (option.get('excel_mapping') or {}).get('changes')
+            if controls and controls[0]['cell'] == change['cell']:
+                match = column, option
+                break
         if match is None:
             raise ValueError('Saved scenario contains a field unavailable under the current evidence; keep it as a historical review')
         column, option = match

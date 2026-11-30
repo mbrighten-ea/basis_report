@@ -54,8 +54,8 @@ def source_window(workbook_mtd, workbook_source, observations):
 def assess(books, month, as_of, daily, capture=None):
     p,f=books['production'],books['flows']
     row=month_row(p,production.SHEET,'E',month)
-    formula=cell(p,production.SHEET,f'HP{row}',True)
-    cached=cell(p,production.SHEET,f'HP{row}')
+    formula=cell(p,production.SHEET,production.actuals_address(p,row),True)
+    cached=cell(p,production.SHEET,production.actuals_address(p,row))
     try:
         reproduced=evaluate(tree(formula),lambda sn,a:cell(p,sn,a),production.SHEET)
     except (ValueError,TypeError,KeyError,IndexError): reproduced=None

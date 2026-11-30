@@ -126,3 +126,56 @@ def test_fresh_reconciliation_keeps_physical_losses_and_explains_capacity_change
     # Existing common-ceiling comparator: 137.3 minus A=131 over 14 hours.
     assert nodes["Troll"]["fixed80_loss_mcm_d"] - old_nodes["Troll"]["fixed80_loss_mcm_d"] == pytest.approx(.8 * 6.3 * 14 / 24 / 30)
     assert result["coverage"]["covered_positive_notices"] == 17
+
+
+def batch_fetch(prior, batch_mode, calls):
+    """Fake provider: one exact-list request, then optional single-SID requests."""
+    def fetch(connection, query, **kwargs):
+        calls.append(query)
+        if "past_events" in query:
+            return {"query": query, "records": deepcopy(prior["events"]["records"]), "retrieved_at": "2026-11-17T17:00:00+00:00"}
+        if query.startswith("sid=("):
+            if batch_mode == "error":
+                raise RuntimeError("Batch rejected")
+            records = [deepcopy(source["records"][0]) for source in prior["production"]]
+            if batch_mode == "partial":
+                records = records[1:]
+            if batch_mode == "duplicate":
+                records.append(deepcopy(records[0]))
+            if batch_mode == "substituted":
+                records[0]["sid"] = records[1]["sid"]
+            if batch_mode == "empty_points":
+                records[0]["points"] = {}
+            return {"query": query, "records": records, "retrieved_at": "2026-11-17T17:00:01+00:00"}
+        records = deepcopy(next(source["records"] for source in prior["production"] if source["records"][0]["sid"] in query))
+        return {"query": query, "records": records, "retrieved_at": "2026-11-17T17:00:02+00:00"}
+    return fetch
+
+
+def test_exact_batch_replaces_sequential_production_requests(prior):
+    calls = []
+    result = refresh_snapshot("2026-11-17T16:59:00Z", "2026-11", fallback=deepcopy(prior), connection=object(),
+                              fetch=batch_fetch(prior, "exact", calls))
+    production_calls = [query for query in calls if "past_events" not in query]
+    assert len(production_calls) == 1 and production_calls[0].startswith("sid=(")
+    assert production_calls[0].endswith("@asof:2026-11-17T16:59:00")
+    rows = production_source_rows(result)
+    summary = production_refresh_summary(rows)
+    assert summary["successful_retrievals"] == 21 and summary["successful_identical_returned_points"] == 21
+    for source, old in zip(result["production"], prior["production"]):
+        # Each source keeps its own identity, points and storage as-of.
+        assert source["records"] == old["records"]
+        assert source["source_asof_query"] == "2026-11-17T16:59:00+00:00"
+        assert source["source_attempt"]["request"]["batched_series"] == 21
+        assert source["source_attempt"]["request"]["date_to"] == "2026-10-31T23:59:59"
+
+
+@pytest.mark.parametrize("batch_mode", ["error", "partial", "duplicate", "substituted", "empty_points"])
+def test_inexact_batch_falls_back_to_every_single_series_request(prior, batch_mode):
+    calls = []
+    result = refresh_snapshot("2026-11-17T16:59:00Z", "2026-11", fallback=deepcopy(prior), connection=object(),
+                              fetch=batch_fetch(prior, batch_mode, calls))
+    single = [query for query in calls if query.startswith('sid="')]
+    assert len(single) == 21
+    assert all("batched_series" not in source["source_attempt"]["request"] for source in result["production"])
+    assert production_refresh_summary(production_source_rows(result))["successful_retrievals"] == 21

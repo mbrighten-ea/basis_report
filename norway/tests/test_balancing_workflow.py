@@ -1,6 +1,6 @@
 """Partial bridges keep pending effects missing and field implementation separate."""
 import unittest
-from norway import ui
+from norway import forecast, ui
 from norway.tests import test_maintenance_residual as residual
 
 
@@ -44,7 +44,10 @@ class DecisionBridgeTests(unittest.TestCase):
         self.assertAlmostEqual(bridge['remaining_difference_mcm_d'],expected)
         self.assertIsNone(bridge['known_incremental_production_change_mcm_d'])
         self.assertTrue(bridge['excluded_known_risks'])
-        self.assertAlmostEqual(ui.decision_bridge_chart(bridge).data[0].y[3],bridge['remaining_difference_mcm_d'])
+        # The stored bridge omits outlooks by design (production_actuals.attach);
+        # the dashboard charts the live production_outlook, which retains them.
+        steps={s['label']:s['change_mcm_d'] for s in forecast.monthly_review_steps(bridge)}
+        self.assertAlmostEqual(steps['Adjustment target'],bridge['remaining_difference_mcm_d'])
 
     def test_missing_mapping_prevents_a_subtotal_even_with_an_explicit_zero(self):
         from norway.tests.test_calendar_reconciliation import CalendarOutlookTests
@@ -61,21 +64,28 @@ class DecisionBridgeTests(unittest.TestCase):
         for edit in (0.,-1.,-5.):
             bridge=MonthlyReviewTests().case(selected=edit)
             fig=ui.decision_bridge_chart(bridge)
-            self.assertAlmostEqual(fig.data[0].y[-1],bridge['remaining_difference_mcm_d']-edit)
-            self.assertAlmostEqual(fig.data[0].y[-2],-edit)
-            self.assertEqual(list(fig.data[0].measure),['relative']*3+['absolute','relative','absolute'])
+            # Three floating bars (known, future unknown, selected); the selected
+            # total is subtracted once and the residual is the engine's value.
+            meta=fig.layout.meta
+            self.assertAlmostEqual(fig.data[0].y[-1],-edit)
+            self.assertEqual(meta['selected_mcm_d'],edit)
+            self.assertAlmostEqual(meta['residual_mcm_d'],bridge['remaining_difference_mcm_d']-edit)
+            self.assertAlmostEqual(meta['bridge_final_mcm_d'],meta['workbook_forecast_mcm_d']+meta['residual_mcm_d'])
+            self.assertEqual([s['measure'] for s in meta['review_steps']],['relative']*3+['absolute','relative','absolute'])
 
     def test_unquantified_known_risk_is_annotated_without_blocking_target(self):
         from norway.tests.test_monthly_review import MonthlyReviewTests
         bridge=MonthlyReviewTests().case(known_change=None)
         fig=ui.decision_bridge_chart(bridge)
-        self.assertEqual(fig.data[0].y[1],0.)
-        self.assertIsNotNone(fig.data[0].y[3])
-        self.assertTrue(fig.layout.annotations)
+        # The known bar is drawn as zero, the target still exists, and the
+        # exclusion is stated beside the chart rather than as a chart annotation.
+        self.assertEqual(fig.data[0].y[0],0.)
+        self.assertIsNotNone(fig.layout.meta['target_mcm_d'])
+        self.assertIn('Unquantified known-event effects are excluded risks, not verified zero.',ui.maintenance_status(bridge))
         self.assertIsNone(bridge['known_incremental_production_change_mcm_d'])
 
     def test_invalid_daily_excel_mapping_is_not_an_input_to_monthly_review(self):
         from norway.tests.test_monthly_review import MonthlyReviewTests
         bridge=MonthlyReviewTests().case(workbook_calendar={'mapping':[{'quantified':False}]})
         self.assertTrue(bridge['complete'])
-        self.assertIsNotNone(ui.decision_bridge_chart(bridge).data[0].y[3])
+        self.assertIsNotNone(ui.decision_bridge_chart(bridge).layout.meta['target_mcm_d'])

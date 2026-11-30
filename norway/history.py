@@ -79,6 +79,8 @@ def decide(state, identifier, status, reason, evidence=None):
         if stored is None:
             raise ValueError('Unknown proposal')
         item = json.loads(stored[0])
+        if 'field_adjustments' in item and status in ('manually applied', 'verified', 'manually submitted'):
+            raise ValueError('Dashboard field scenarios cannot attest Excel application or publication')
         if item.get('kind') == 'maintenance' and status in ('manually applied','verified','manually submitted'):
             raise ValueError('Maintenance drafts change review assumptions only; they cannot attest Excel application or publication')
         if item.get('kind') == 'maintenance' and status in ('accepted','revised'):
@@ -88,7 +90,9 @@ def decide(state, identifier, status, reason, evidence=None):
         if item.get('kind') == 'imported' and status in ('accepted', 'revised'):
             run_id = db.execute('SELECT run_id FROM proposals WHERE id=?', (identifier,)).fetchone()[0]
             run = json.loads(db.execute('SELECT payload FROM runs WHERE id=?', (run_id,)).fetchone()[0])
-            checked = validate_import(state, run, [{'cell': c['cell'], 'after': c['after']} for c in item.get('changes', [])])
+            checked = (validate_field_import(state, run, item['field_adjustments'], item['input_validation']['context'])
+                if 'field_adjustments' in item else
+                validate_import(state, run, [{'cell': c['cell'], 'after': c['after']} for c in item.get('changes', [])]))
             if not checked.get('verified'):
                 raise ValueError('Imported proposal lacks a validated workbook/scenario context; regenerate the analysis')
         if item.get('kind') in ('production', 'no-change', 'imported', 'policy') and item.get('policy_version') != policy.VERSION:
@@ -143,7 +147,7 @@ def approve_policy(state, threshold, residual_min, residual_max, reason):
 
 
 def validate_import(state, run, changes, context=None):
-    """Reproduce allowed numeric controls against the currently registered snapshot."""
+    """Reproduce legacy numeric controls against their immutable saved snapshot."""
     from . import candidates, flows, production
     if not run.get('registration_id') or not run.get('sources') or not run.get('validation'):
         if context:
@@ -153,11 +157,9 @@ def validate_import(state, run, changes, context=None):
         'source_hashes': {role: source['sha256'] for role, source in run['sources'].items()}}
     if context is not None and context != expected:
         raise ValueError('Recommendation workbook version, source hashes or reporting period mismatch')
-    with opened(state) as (record, books):
+    with opened(state, run['registration_id']) as (record, books):
         if record['id'] != expected['registration_id'] or any(record['sources'][r]['sha256'] != sha for r, sha in expected['source_hashes'].items()):
-            raise ValueError('Recommendation targets a superseded workbook snapshot')
-        if any(value != 'unchanged since registration' for value in record['original_file_status'].values()):
-            raise ValueError('Source workbook changed; register and review it before importing or accepting recommendations')
+            raise ValueError('Recommendation snapshot identity mismatch')
         if len({c['cell'] for c in changes}) != len(changes) or any(not production.numeric(c['after']) for c in changes):
             raise ValueError('Recommended inputs must be unique finite numeric scenario controls')
         if not changes:
@@ -177,23 +179,79 @@ def validate_import(state, run, changes, context=None):
     return {'verified': True, 'context': expected, 'scenario': scenario}
 
 
+def field_import_template(run):
+    return {'schema_version': '1.2', 'run_id': run['run_id'],
+        'context': {'registration_id': run['registration_id'], 'reporting_month': run['reporting_month'],
+            'source_hashes': {role: source['sha256'] for role, source in run['sources'].items()}},
+        'recommendations': [{'reason': 'Explain the proposed field adjustments', 'field_adjustments': []}]}
+
+
+def validate_field_import(state, run, adjustments, context):
+    """Map signed net-field adjustments into a dashboard-only scenario."""
+    from . import field_scenarios, maintenance, production, review_methods
+    if not run.get('registration_id') or not run.get('sources') or not run.get('validation'):
+        raise ValueError('Run has no verifiable saved forecast context')
+    expected = field_import_template(run)['context']
+    if context != expected:
+        raise ValueError('Recommendation workbook version, source hashes or reporting period mismatch')
+    with opened(state, run['registration_id']) as (record, books):
+        if record['id'] != expected['registration_id'] or any(
+                record['sources'][role]['sha256'] != sha for role, sha in expected['source_hashes'].items()):
+            raise ValueError('Recommendation snapshot identity mismatch')
+        bundle = review_methods.activate(run, books)
+        fields = bundle['production']['field_registry']
+        options = field_scenarios.catalogue(bundle['production']['candidates'])
+        model = {}
+        field_scenarios.prepare(model, options)
+        selected = set()
+        for adjustment in adjustments:
+            matches = [field for field in fields if maintenance.key(field['field']) == maintenance.key(adjustment['field'])]
+            if len(matches) != 1:
+                raise ValueError('Unknown or ambiguous field: '+adjustment['field'])
+            field = matches[0]
+            column = field['column']
+            if column in selected:
+                raise ValueError('Duplicate field adjustment: '+field['field'])
+            if not production.numeric(field['cached_mcm_d']):
+                raise ValueError('Field baseline unavailable: '+field['field'])
+            selected.add(column)
+            model['field_choices'][column] = {'include': True, 'edited': True, 'excluded': False,
+                'forecast': field['cached_mcm_d']+adjustment['adjustment_mcm_d'],
+                'workbook_mcm_d': field['cached_mcm_d'], 'input_semantics': field_scenarios.INPUT_SEMANTICS}
+        scenario = field_scenarios.simulate_choices(bundle, books, model['field_choices'], options)
+        scenario['field_workspace'] = field_scenarios.workspace_export(model)
+    return {'verified': True, 'context': expected, 'scenario': scenario}
+
+
 def import_feedback(state, run_id, document):
     # Recommendations are always new proposals. Imported statuses cannot attest physical actions.
     expected = {'schema_version', 'run_id', 'recommendations'}
-    if not isinstance(document, dict) or document.get('schema_version') not in ('1.0', '1.1') or set(document) != (expected | {'context'} if document.get('schema_version') == '1.1' else expected):
-        raise ValueError('Expected recommendation schema 1.0, or 1.1 with workbook context')
+    if not isinstance(document, dict) or document.get('schema_version') not in ('1.0', '1.1', '1.2') or set(document) != (expected | {'context'} if document.get('schema_version') in ('1.1', '1.2') else expected):
+        raise ValueError('Expected recommendation schema 1.2 for dashboard field adjustments, or legacy 1.0/1.1 controls')
     if document['run_id'] != run_id or not isinstance(document['recommendations'], list):
         raise ValueError('Recommendation run ID mismatch')
-    if document['schema_version'] == '1.1' and not isinstance(document['context'], dict):
-        raise ValueError('Recommendation schema 1.1 requires explicit workbook context')
+    if document['schema_version'] in ('1.1', '1.2') and not isinstance(document['context'], dict):
+        raise ValueError('Recommendation requires explicit saved forecast context')
+    field_mode = document['schema_version'] == '1.2'
     rows = document['recommendations']
     for row in rows:
-        if not isinstance(row, dict) or set(row) - {'reason', 'changes', 'decision', 'proposal_id'}:
+        allowed = {'reason', 'decision', 'proposal_id', 'field_adjustments' if field_mode else 'changes'}
+        if not isinstance(row, dict) or set(row) - allowed:
             raise ValueError('Unexpected recommendation fields; policies cannot be imported')
         if not isinstance(row.get('reason'), str) or not row['reason'].strip():
             raise ValueError('Recommendation needs a reason')
         if row.get('decision', 'proposed') not in ('proposed', 'accepted', 'rejected', 'revised'):
             raise ValueError('Imported recommendations cannot attest manual application, verification or submission')
+        if field_mode:
+            adjustments = row.get('field_adjustments')
+            if not isinstance(adjustments, list) or any(not isinstance(adjustment, dict)
+                    or set(adjustment) != {'field', 'adjustment_mcm_d'}
+                    or not isinstance(adjustment['field'], str) or not adjustment['field'].strip()
+                    or not isinstance(adjustment['adjustment_mcm_d'], (int, float))
+                    or isinstance(adjustment['adjustment_mcm_d'], bool)
+                    or not math.isfinite(adjustment['adjustment_mcm_d']) for adjustment in adjustments):
+                raise ValueError('Expected field names and finite signed adjustment_mcm_d values')
+            continue
         changes = row.get('changes', [])
         if not isinstance(changes, list) or any(not isinstance(c, dict) or set(c) != {'cell', 'after'} or
                not isinstance(c['cell'], str) or not re.fullmatch(r'(Forecasts|Production mcm_d)![A-Z]+\d+', c['cell'])
@@ -206,14 +264,16 @@ def import_feedback(state, run_id, document):
         raise ValueError('Unknown analysis run')
     run = json.loads(stored[0])
     # Validate the entire document before persisting any recommendation.
-    checked = [validate_import(state, run, r.get('changes', []), document.get('context')) for r in rows]
+    checked = [validate_field_import(state, run, row['field_adjustments'], document['context']) if field_mode else
+        validate_import(state, run, row.get('changes', []), document.get('context')) for row in rows]
     return [propose(state, run_id, {**check.get('scenario', {}), 'kind': 'imported',
              'scenario_kind': check.get('scenario', {}).get('kind'),
              'reason': r['reason'], 'changes': check.get('scenario', {}).get('changes', r.get('changes', [])),
              'input_validation': {k: v for k, v in check.items() if k != 'scenario'},
              'suggested_decision': r.get('decision', 'proposed'), 'status': 'proposed',
+             **({'field_adjustments': r['field_adjustments']} if field_mode else {}),
              'applied': False, 'published': False,
-             'verification': 'Numeric path checked against registered sources; analyst approval required' if check['verified'] else check['reason']}) for r, check in zip(rows, checked)]
+             'verification': 'Dashboard scenario checked against saved forecast; no Excel changes' if check['verified'] else check['reason']}) for r, check in zip(rows, checked)]
 
 
 def invalidate_legacy(state):

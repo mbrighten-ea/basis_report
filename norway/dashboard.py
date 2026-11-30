@@ -1,6 +1,5 @@
 """Local Streamlit entry point and deliberate Settings operations."""
 from datetime import date
-from contextlib import nullcontext
 import os
 
 import streamlit as st
@@ -25,16 +24,14 @@ def main():
     .stApp {background:#F1F4F6;color:#0A1728}
     [data-testid="stMainBlockContainer"] {max-width:1800px;padding:2.5rem 1.5rem 2rem}
     h1 {font-size:1.55rem!important} h2 {font-size:1.35rem!important}
-    h3 {font-size:1.12rem!important;font-weight:650!important;border-left:3px solid #AC0B3D;padding-left:.55rem}
+    h3 {font-size:1.12rem!important;font-weight:650!important}
     h1,h2,h3,[data-testid="stMetricValue"] {color:#0A1728}
     [data-testid="stMetricValue"] {font-size:1.7rem;font-weight:650}
     [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {color:#354a5f!important}
-    .st-key-month_end_projection [data-testid="stMetricValue"] {color:#AC0B3D;font-size:1.5rem}
     .st-key-production_outlook_panel,.st-key-maintenance_outlook_panel,
     .st-key-maintenance_history_panel,.st-key-maintenance_detail_panel {background:white;border-radius:6px}
     [data-testid="stTable"] td {background:#fff!important;color:#0A1728;border-bottom:1px solid #e0e7ef}
     [data-testid="stTable"] th {background:#e4edf5!important;color:#0A1728}
-    .st-key-final_residual {background:#fff;border-left:4px solid #AC0B3D;padding:.7rem 1rem}
     @media (max-width:1000px) {
       [data-testid="stHorizontalBlock"] {flex-wrap:wrap}
       [data-testid="stColumn"] {min-width:100%!important}
@@ -45,21 +42,11 @@ def main():
     [data-testid="stNumberInput"] input {text-align:right}
     [data-testid="stAppDeployButton"] {display:none}
     [data-testid="stElementContainer"] {--st-spacing-md:.65rem}
-    .st-key-candidate_table td,.st-key-candidate_table th {white-space:normal!important;overflow-wrap:break-word}
-    .st-key-candidate_table table {table-layout:fixed;width:100%}
-    .st-key-candidate_table td:last-child,.st-key-candidate_table th:last-child {width:40%}
-    .st-key-candidate_table td {background:#fff!important;color:#0A1728;border-bottom:1px solid #e0e7ef}
-    .st-key-candidate_table th {background:#e4edf5!important;color:#0A1728;font-weight:650}
-    .st-key-candidate_table td:first-child,.st-key-candidate_table th:first-child {width:14%}
-    .st-key-candidate_table td:nth-child(2),.st-key-candidate_table th:nth-child(2),
-    .st-key-candidate_table td:nth-child(3),.st-key-candidate_table th:nth-child(3),
-    .st-key-candidate_table td:nth-child(4),.st-key-candidate_table th:nth-child(4) {width:11%}
-    .st-key-candidate_table td:last-child,.st-key-candidate_table th:last-child {width:53%}
     </style>''', unsafe_allow_html=True)
     pages = st.navigation([st.Page(str(ui.ROOT/'norway/production_page.py'), title='Production', default=True),
         st.Page(str(ui.ROOT/'norway/fields_page.py'), title='Fields', url_path='fields'),
         st.Page(str(ui.ROOT/'norway/maintenance_page.py'), title='Maintenance', url_path='maintenance'),
-        st.Page(str(ui.ROOT/'norway/flows_page.py'), title='Flows', url_path='flows'), st.Page(str(ui.ROOT/'norway/reviews_page.py'), title='Reviews', url_path='reviews')], position='top')
+        st.Page(str(ui.ROOT/'norway/reviews_page.py'), title='Reviews', url_path='reviews')], position='top')
     page = pages.url_path
     if page=='':
         st.html('<style>.block-container {max-width:1800px}</style>')
@@ -100,17 +87,13 @@ def main():
         attempts = st.session_state.setdefault('maintenance_load_attempts', set())
         # Navigation/reruns reuse saved captures. Only explicit Retry / Update
         # may invoke Shooju; incomplete capacity attribution is not a trigger.
-    field_context = None
     if page=='' and bundle:
         from norway.production_page import reporting_controls
         reporting_controls(state,bundle)
     else:
         with st.container(horizontal=True,vertical_alignment='center',gap='small'):
-            if page=='fields' and bundle:
-                st.markdown('**Fields**',help=ui.review_metadata(bundle),width='stretch')
-                field_context = st.popover('Maintenance notes',help='Maintenance qualifications, reporting dates and existing retry control')
-            else:
-                st.markdown('**Norwegian gas review**',width='stretch')
+            st.markdown(('**Fields** · ' if page=='fields' else '')+ui.review_metadata(bundle)
+                if bundle else '**Norwegian gas review**',width='stretch')
             if st.button('Settings',width='content'):
                 st.session_state['settings_open'] = True
     if st.session_state.get('settings_open'):
@@ -118,9 +101,7 @@ def main():
     if notice := st.session_state.pop('review_notice', None):
         st.toast(notice)
     if bundle:
-        # Only Fields relocates this existing disclosure/control group. The
-        # retry path is identical and popover opening does not trigger loading.
-        with field_context if field_context is not None else nullcontext():
+        if page not in ('', 'maintenance'):
             gaps = maintenance_loading.missing(bundle)
             if page!='' and (notice := maintenance_loading.coverage_notice(bundle)):
                 st.caption(notice)
@@ -133,8 +114,6 @@ def main():
                             st.rerun()
                         except (ValueError, OSError, TypeError) as exc:
                             st.error('Maintenance retrieval failed ('+type(exc).__name__+'). Retry when the source is available.')
-            if page!='':
-                st.caption(ui.review_metadata(bundle))
         if bundle['data_as_of'] < bundle['requested_as_of']:
             st.markdown(':red[Observed data end before the selected as-of date.]')
         try:

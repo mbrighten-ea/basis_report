@@ -17,21 +17,22 @@ def monthly_chart(field, month, evaluation=None, analyst_value=None, months=24, 
         if production.numeric(r.get('observed_mcm_d'))])
     estimates=source.get('estimated_history',[])
     for points,name,color,dash in ((reported,'Reported actuals',ui.NAVY,'solid'),
-            (estimates,'Estimated actuals',ui.PURPLE,'dash')):
+            (estimates,'Workbook estimates',ui.PURPLE,'dash')):
         pts=[r for r in points if start<=pd.Timestamp(r['month'])<pd.Timestamp(month)]
         if not pts: continue
         pts=sorted(pts,key=lambda p:p['month'])
-        if name=='Estimated actuals':
+        if name=='Workbook estimates':
             preceding=[p for p in reported if p['month']<pts[0]['month']]
             if preceding: pts=[max(preceding,key=lambda p:p['month']),*pts]
         estimated=[p.get('source_type')=='Estimated actuals' or p in estimates for p in pts]
         labels=[('Estimated | Based on workbook formula' if 'formula' in p.get('estimate_origin','').lower() or p.get('original_formula')
-            else 'Estimated | '+p.get('estimate_origin','Workbook estimate')) if est else 'Reported actuals'
+            else 'Estimated | '+p.get('estimate_origin','Workbook estimate'))+'; workbook forecast/estimate, not reported' if est else
+            'Reported actuals'+(' | '+p['observation_source'] if p.get('observation_source') else '')
             for p,est in zip(pts,estimated)]
         fig.add_trace(go.Scatter(x=pd.to_datetime([r['month'] for r in pts]),y=[r['mcm_d'] for r in pts],
-            name=name,mode='lines+markers',line=dict(color=color,width=2,dash=dash),
-            marker=dict(size=[7 if est else 0 for est in estimated] if name=='Estimated actuals' else 6,
-                symbol='circle-open' if name=='Estimated actuals' else 'circle',line=dict(width=2)),
+            name=name,mode='lines+markers' if name=='Workbook estimates' or len(pts)==1 else 'lines',line=dict(color=color,width=2,dash=dash),
+            marker=dict(size=[7 if est else 0 for est in estimated] if name=='Workbook estimates' else 6,
+                symbol='circle-open' if name=='Workbook estimates' else 'circle',line=dict(width=2)),
             customdata=labels,
             hovertemplate='%{x|%B %Y} | %{customdata} | %{y:.3~g} mcm/d<extra></extra>'))
     horizon=sorted((r for r in rows if r['month']>=month
@@ -96,8 +97,8 @@ def monthly_chart(field, month, evaluation=None, analyst_value=None, months=24, 
             hovertemplate='%{x|%B %Y}: %{y:.3~g} mcm/d<br>%{customdata}<extra>'+point['name']+'</extra>'))
     fig.add_vline(x=pd.Timestamp(month).timestamp()*1000,line_dash='dot',line_color='#CDD4DB')
     fig.update_layout(template='plotly_white',font=dict(color=ui.NAVY,size=12),
-        height=440,margin=dict(l=8,r=12,t=15,b=85),yaxis_title='mcm/d',
-        legend=dict(orientation='h',y=-.22,font=dict(size=11)),hovermode='x unified',
+        height=420,margin=dict(l=8,r=12,t=15,b=72),yaxis_title='mcm/d',
+        legend=dict(orientation='h',y=-.15,font=dict(size=12)),hovermode='x unified',
         meta=dict(review_month=month,selected_forecast_mcm_d=analyst_value,
             suggested_forecast_mcm_d=package_value,workbook_forecast_mcm_d=current))
     fig.update_xaxes(tickformat='%b %Y',nticks=7,range=[start,stop])

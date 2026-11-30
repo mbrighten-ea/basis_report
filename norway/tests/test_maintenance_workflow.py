@@ -1,5 +1,6 @@
 """Real-formula, interval, source and dashboard workflow verification."""
 from copy import deepcopy
+from datetime import datetime, timedelta
 import json
 import statistics
 from unittest.mock import patch
@@ -56,7 +57,266 @@ def test_approved_d7a_ledger_changes_only_the_reviewed_stream(sleipner_capture):
     assert node['physical_loss_mcm_d'] is None and node['selected_loss_mcm_d']==pytest.approx(5.5/30)
 
 
-@pytest.mark.parametrize('change',['other_notice','additional_notice','new_revision','missing_capacity','missing_feed','changed_feed'])
+def d7a_follow_up_snapshot(original):
+    snapshot=deepcopy(original)
+    snapshot['as_of']='2026-11-26T10:00:00+00:00'
+    template=[record for record in original['events']['records']
+        if record['fields']['source_obj']['event_id']=='2026-378']
+    for record in deepcopy(template):
+        meta=record['fields']['source_obj']
+        meta.update(event_id='2026-379',revision='002',publication_date_time='2026-11-24T19:24:28+0100',event_status='Active')
+        record['sid']=record['sid'].replace('2026-378','2026-379')
+        value={'Technical Capacity':13.2,'Available Capacity':7.1,'Unavailable Capacity':6.1}[meta['capacity_type']]
+        record['points']={(datetime.fromisoformat(stamp)+timedelta(days=offset)).isoformat():value
+            for stamp in record['points'] for offset in (2,3)}
+        snapshot['events']['records'].append(record)
+    return snapshot
+
+
+def test_approved_follow_up_d7a_notice_restores_complete_monthly_target(sleipner_capture):
+    original,book,dates,_=sleipner_capture
+    dates=month_dates('2026-11')[:24]
+    prior=calculate(original,book,dates)
+    result=calculate(d7a_follow_up_snapshot(original),book,dates)
+    account=result['accounting']
+    assert account['complete_known_adjustment'] and not account['unresolved']
+    stream=next(stream for stream in account['streams'] if stream['node']=='Sleipner')
+    assert set(stream['notice_profiles'])=={'2026-378','2026-379'}
+    follow_up=stream['notice_profiles']['2026-379']
+    assert sum(follow_up.values())==pytest.approx(12.2)
+    assert follow_up['2026-11-24']==pytest.approx(4.575)
+    assert follow_up['2026-11-25']==pytest.approx(6.1)
+    assert follow_up['2026-11-26']==pytest.approx(1.525)
+    assert [stream for stream in account['streams'] if stream['node']!='Sleipner']==[
+        stream for stream in prior['accounting']['streams'] if stream['node']!='Sleipner']
+    notices=[notice for notice in result['notices'] if notice['asset']=='Sleipner' and notice['positive_restriction']]
+    assert all(notice['alpha']==1. and notice['conditional_mapping'] for notice in notices)
+    node=next(node for node in result['nodes'] if node['node']=='Sleipner')
+    assert node['physical_loss_mcm_d'] is None
+    daily=[{'date':day,'actual_mcm_d':320.} for day in month_dates('2026-11')[:24]]
+    diagnostics=production.diagnostics(319.,320.,'2026-11',[row['date'] for row in daily])
+    bridge=workflow_review(result,diagnostics,daily,{},controls={
+        'maintenance_impact_method':'Direct production loss','maintenance_direct_loss_mcm_d':0.})
+    assert bridge['complete'] and not bridge['unresolved_components']
+    assert bridge['remaining_difference_mcm_d']==pytest.approx(
+        bridge['current_deviation_mcm_d']+bridge['planned_maintenance_effect_mcm_d']+
+        bridge['extra_unplanned_risk_full_month_change_mcm_d'])
+
+
+@pytest.mark.parametrize('change,admitted',[('revision',True),('earlier_revision',False),('dates',False),
+                                            ('capacity',False),('extra_notice',False)])
+def test_follow_up_d7a_admits_only_reviewed_events_with_unchanged_start_and_capacity(sleipner_capture,change,admitted):
+    from norway.analysis.maintenance_shadow import capacity_events
+    from norway.maintenance_workflow import reviewed_d7a_notices
+
+    original,book,dates,_=sleipner_capture
+    snapshot=d7a_follow_up_snapshot(original)
+    for record in snapshot['events']['records']:
+        meta=record['fields']['source_obj']
+        if meta['event_id']!='2026-379':
+            continue
+        # A later revision with identical content is a routine reissue.
+        if change=='revision':meta['revision']='003'
+        if change=='earlier_revision':meta['revision']='001'
+        if change=='extra_notice':meta['event_id']='unreviewed-sleipner-notice'
+        if change=='dates':  # a moved start is a new outage period, not a duration revision
+            record['points']={(datetime.fromisoformat(stamp)+timedelta(hours=1)).isoformat():value
+                for stamp,value in record['points'].items()}
+        if change=='capacity':
+            value={'Technical Capacity':13.2,'Available Capacity':7.,'Unavailable Capacity':6.2}[meta['capacity_type']]
+            record['points']=dict.fromkeys(record['points'],value)
+    _,notices,unresolved,_=capacity_events(snapshot)
+    assert not unresolved
+    assert bool(reviewed_d7a_notices([notice for notice in notices if notice['asset']=='Sleipner']))==admitted
+
+
+def extended_revision_snapshot(original, hours=24, revision='003', as_of='2026-11-27T10:00:00+00:00'):
+    """Mirror live 2026-379 rev. 003: same capacities, end extended by 24 h."""
+    snapshot=d7a_follow_up_snapshot(original)
+    snapshot['as_of']=as_of
+    for record in snapshot['events']['records']:
+        meta=record['fields']['source_obj']
+        if meta['event_id']!='2026-379':
+            continue
+        meta.update(revision=revision,publication_date_time='2026-11-25T19:46:09+0100',remarks='Uncertain duration')
+        last=max(datetime.fromisoformat(stamp) for stamp in record['points'])
+        value=next(iter(record['points'].values()))
+        record['points'].update({(last+timedelta(hours=hour)).isoformat():value for hour in range(1,hours+1)})
+    return snapshot
+
+
+def test_duration_only_revision_inherits_d7a_and_recalculates_the_loss(sleipner_capture):
+    original,book,_,_=sleipner_capture
+    dates=month_dates('2026-11')[:26]
+    approved=calculate(d7a_follow_up_snapshot(original),book,dates)
+    result=calculate(extended_revision_snapshot(original),book,dates)
+    account=result['accounting']
+    assert account['complete_known_adjustment'] and not account['unresolved']
+    stream=next(s for s in account['streams'] if s['node']=='Sleipner')
+    revised=stream['notice_profiles']['2026-379']
+    # Same start and capacity; the end moves 24 h, so exactly one more day of 6.1 mcm/d.
+    assert sum(revised.values())==pytest.approx(12.2+6.1)
+    assert revised['2026-11-26']==pytest.approx(6.1) and revised['2026-11-27']==pytest.approx(1.525)
+    assert stream['notice_profiles']['2026-378']==next(s for s in approved['accounting']['streams']
+                                                     if s['node']=='Sleipner')['notice_profiles']['2026-378']
+    notice=next(n for n in result['notices'] if n['event_id']=='2026-379')
+    assert notice['conditional_mapping'] and notice['d7a_duration_revised']
+    assert notice['d7a_reviewed_revision']==2 and notice['d7a_reviewed_end_utc']=='2026-11-26T05:00:00+00:00'
+    assert notice['attributed_monthly_loss_mcm_d']==pytest.approx(18.3/30)
+    assert not next(n for n in result['notices'] if n['event_id']=='2026-378')['d7a_duration_revised']
+    # The uncertain duration is kept as a bounded sensitivity, not resolved or added.
+    duration=[s for s in result['input_sensitivities'] if s['kind']=='uncertain_duration' and s['event_id']=='2026-379']
+    assert len(duration)==1 and duration[0]['remark']=='Uncertain duration'
+    remaining_days=.75+3  # 27 Nov 06:00 Oslo to month end: rest of 27 Nov, then 28-30 Nov
+    assert duration[0]['monthly_loss_change_mcm_d']==pytest.approx(6.1*remaining_days/30)
+    assert duration[0]['target_change_mcm_d']<0
+    others=[s for s in account['streams'] if s['node']!='Sleipner']
+    assert others==[s for s in approved['accounting']['streams'] if s['node']!='Sleipner']
+
+
+@pytest.mark.parametrize('hours,revision',[(72,'004'),(24*8,'004')])
+def test_further_duration_revisions_stay_within_the_month(sleipner_capture,hours,revision):
+    original,book,_,_=sleipner_capture
+    dates=month_dates('2026-11')[:26]
+    result=calculate(extended_revision_snapshot(original,hours=hours,revision=revision),book,dates)
+    account=result['accounting']
+    assert account['complete_known_adjustment']
+    profile=next(s for s in account['streams'] if s['node']=='Sleipner')['notice_profiles']['2026-379']
+    # Only November hours count; a restriction beyond 1 Dec 00:00 Oslo is outside this month.
+    end=min(datetime.fromisoformat('2026-11-26T05:00:00+00:00')+timedelta(hours=hours),
+            datetime.fromisoformat('2026-11-30T23:00:00+00:00'))
+    notified_hours=(end-datetime.fromisoformat('2026-11-24T05:00:00+00:00')).total_seconds()/3600
+    assert sum(profile.values())==pytest.approx(6.1*notified_hours/24)
+    assert set(profile)==set(month_dates('2026-11'))
+    if hours>100:  # already reaches month end, so no further within-month bound
+        assert not [s for s in result['input_sensitivities'] if s['event_id']=='2026-379']
+
+
+def test_overlapping_duration_revision_and_sibling_notice_are_not_double_counted(sleipner_capture):
+    """378 moved to overlap 379: the merged engine takes the lower availability per hour."""
+    original,book,_,_=sleipner_capture
+    dates=month_dates('2026-11')[:26]
+    snapshot=extended_revision_snapshot(original)
+    for record in snapshot['events']['records']:
+        meta=record['fields']['source_obj']
+        if meta['event_id']=='2026-378':
+            # Duration-only revision of 378 that runs into the 379 period (start unchanged).
+            meta.update(revision='002')
+            last=max(datetime.fromisoformat(stamp) for stamp in record['points'])
+            value=next(iter(record['points'].values()))
+            record['points'].update({(last+timedelta(hours=h)).isoformat():value for h in range(1,49)})
+    result=calculate(snapshot,book,dates)
+    stream=next(s for s in result['accounting']['streams'] if s['node']=='Sleipner')
+    # 24 Nov 06:00-26 Nov 06:00 Oslo is restricted by both: available min(7.7,7.1)=7.1, loss 6.1 not 11.6.
+    assert stream['daily_loss_mcm_d']['2026-11-25']==pytest.approx(6.1)
+    assert max(stream['daily_loss_mcm_d'].values())<=6.1+1e-9
+    assert sum(sum(p.values()) for p in stream['notice_profiles'].values())==pytest.approx(sum(stream['daily_loss_mcm_d'].values()))
+
+
+def test_current_workbook_reference_replaces_the_approval_time_value(sleipner_capture):
+    """The 27 Nov workbook changed Eirin to a depletion formula (1.0217 mcm/d)."""
+    original,book,_,_=sleipner_capture
+    dates=month_dates('2026-11')[:24]
+    references=workbook_references(book,'2026-11')
+    references['EIRIN']=deepcopy(references['EIRIN'])
+    references['EIRIN']['reference_mcm_d']=1.0217151755313076
+    with patch('norway.maintenance_workflow.workbook_references',return_value=references):
+        result=calculate(d7a_follow_up_snapshot(original),book,dates)
+    assert result['accounting']['complete_known_adjustment']
+    notice=next(n for n in result['notices'] if n['event_id']=='2026-379')
+    assert notice['normal_throughput_mcm_d']==pytest.approx(14.265169,abs=5e-7)
+    # 7.1 available is below both references, so the notified 6.1 is the loss either way.
+    assert notice['attributed_monthly_loss_mcm_d']==pytest.approx(12.2/30)
+
+
+@pytest.mark.parametrize('change',['unit','month','negative','shared_column','aggregate_twice'])
+def test_invalid_workbook_feed_reference_blocks_d7a_and_names_the_input(sleipner_capture,change):
+    original,book,_,_=sleipner_capture
+    dates=month_dates('2026-11')[:24]
+    from norway import field_construction
+    references=deepcopy(workbook_references(book,'2026-11'))
+    if change=='unit':references['GUNGNE']['unit']='kSm3/d'
+    if change=='month':references['GUNGNE']['month']='2026-10'
+    if change=='negative':references['GUNGNE']['reference_mcm_d']=-1.
+    if change=='shared_column':references['EIRIN']['column']=references['UTGARD']['column']
+    real=field_construction.aggregate_coefficients
+
+    def coefficients(book,row,columns):
+        found=real(book,row,columns)
+        # A feed counted twice in the national formula leaves the aggregation boundary.
+        return {**found,references['EIRIN']['column']:2} if change=='aggregate_twice' else found
+    with patch('norway.maintenance_workflow.workbook_references',return_value=references), \
+         patch.object(field_construction,'aggregate_coefficients',coefficients):
+        result=calculate(d7a_follow_up_snapshot(original),book,dates)
+    assert not result['accounting']['complete_known_adjustment']
+    reason=next(b['reason'] for b in result['accounting']['unresolved'] if b['node']=='Sleipner')
+    assert reason.startswith('The D7A treatment needs a valid seven-feed workbook reference: ')
+    expected={'unit':'GUNGNE is not a 2026-11 mcm/d rate','month':'GUNGNE is not a 2026-11 mcm/d rate',
+              'negative':'GUNGNE has no finite non-negative rate','shared_column':'feeds share a workbook column',
+              'aggregate_twice':'EIRIN (Production mcm_d!'}[change]
+    assert expected in reason
+    assert all('conditional_mapping' not in n for n in result['notices'])
+
+
+def troll_rows(original, values=(137.3,121.3,17.), event_id='2026-380', revision='002'):
+    rows=deepcopy([r for r in original['events']['records'] if r['fields']['source_obj']['event_id']=='2026-378'])
+    for row in rows:
+        meta=row['fields']['source_obj']
+        meta.update(event_id=event_id,affected_asset_or_unit='Troll',revision=revision)
+        row['sid']=row['sid'].replace('2026-378',event_id)
+        row['points']=dict.fromkeys(row['points'],dict(zip(('Technical Capacity','Available Capacity',
+            'Unavailable Capacity'),values))[meta['capacity_type']])
+    return rows
+
+
+def test_troll_2026_380_uses_the_notified_unavailable_capacity_with_sensitivity(sleipner_capture):
+    original,book,dates,_=sleipner_capture
+    snapshot={**original,'events':{**original['events'],'records':original['events']['records']+troll_rows(original)}}
+    result=calculate(snapshot,book,dates)
+    account=result['accounting']
+    assert account['complete_known_adjustment'] and 'Troll' in account['selected_nodes']
+    notice=next(n for n in result['notices'] if n['event_id']=='2026-380')
+    # Live 2026-380 rev. 002: 137.3 - 121.3 = 16.0, but 17.0 is notified.
+    assert notice['capacity_status']=='Provisional: source capacity identity inconsistent'
+    assert notice['source_inconsistency']['warning']==('2026-380 rev. 002: technical 137.3 − available 121.3 = 16, '
+                                                       'but unavailable is 17 mcm/d')
+    stream=next(s for s in account['streams'] if s['node']=='Troll')
+    node=next(n for n in result['nodes'] if n['node']=='Troll')
+    # Interval engine: loss = min(Q,C) - min(Q,A) with A = 137.3 - 17 = 120.3 (central).
+    expected=min(node['normal_throughput_mcm_d'],137.3)-min(node['normal_throughput_mcm_d'],120.3)
+    assert sum(stream['notice_profiles']['2026-380'].values())==pytest.approx(expected)
+    sensitivity=next(s for s in result['input_sensitivities'] if s['kind']=='source_inconsistency')
+    assert sensitivity['central_unavailable_mcm_d']==17. and sensitivity['alternative_unavailable_mcm_d']==pytest.approx(16.)
+    assert sensitivity['monthly_loss_change_mcm_d']==pytest.approx(-1./30)
+    assert any('2026-380 rev. 002 (Troll): provisional loss' in a for a in result['assumptions'])
+    # Unchanged accounting for every other node.
+    baseline=calculate(original,book,dates)
+    assert [s for s in account['streams'] if s['node']!='Troll']==[s for s in baseline['accounting']['streams'] if s['node']!='Troll']
+
+
+@pytest.mark.parametrize('values,event_id',[((137.3,121.3,18.),'2026-380'),((137.3,120.,17.),'2026-380'),
+                                            ((137.3,121.3,17.),'2026-381')])
+def test_other_capacity_identity_failures_remain_unresolved(sleipner_capture,values,event_id):
+    original,book,dates,_=sleipner_capture
+    rows=troll_rows(original,values,event_id)
+    result=calculate({**original,'events':{**original['events'],'records':original['events']['records']+rows}},book,dates)
+    reason=next(b['reason'] for b in result['accounting']['unresolved'] if b['node']=='Troll')
+    assert reason.startswith(f'Unresolved capacity observations/reference state: {event_id} ({event_id} rev. 002: technical')
+    assert not result['accounting']['complete_known_adjustment']
+    assert 'Troll' not in result['accounting']['selected_nodes']
+    assert not result['input_sensitivities']
+
+
+def test_troll_provisional_basis_needs_aligned_hours(sleipner_capture):
+    original,book,dates,_=sleipner_capture
+    rows=troll_rows(original)
+    unavailable=next(r for r in rows if r['fields']['source_obj']['capacity_type']=='Unavailable Capacity')
+    unavailable['points'].pop(max(unavailable['points']))
+    result=calculate({**original,'events':{**original['events'],'records':original['events']['records']+rows}},book,dates)
+    assert 'Troll' in {b['node'] for b in result['accounting']['unresolved']}
+
+
+@pytest.mark.parametrize('change',['other_notice','additional_notice','changed_capacity','missing_capacity','missing_feed'])
 def test_d7a_approval_fails_closed_outside_reviewed_scope(sleipner_capture,change):
     original, book, dates, _=sleipner_capture
     rows=deepcopy([r for r in original['events']['records'] if r['fields']['source_obj']['event_id']=='2026-378'])
@@ -67,16 +327,17 @@ def test_d7a_approval_fails_closed_outside_reviewed_scope(sleipner_capture,chang
             records.extend(deepcopy(rows))
         for row in rows:
             row['fields']['source_obj']['event_id']='other-sleipner-test'
-    if change=='new_revision':
+    if change=='changed_capacity':  # a new revision that changes capacity is a material change
         for row in rows:
             row['fields']['source_obj']['revision']='002'
+            kind=row['fields']['source_obj']['capacity_type']
+            row['points']=dict.fromkeys(row['points'],{'Technical Capacity':13.2,'Available Capacity':7.2,
+                                                       'Unavailable Capacity':6.}[kind])
     if change=='missing_capacity':
         records.remove(rows[0])
     references=workbook_references(book, snapshot['month'])
     if change=='missing_feed':
         del references['GUNGNE']
-    if change=='changed_feed':
-        references['GUNGNE']['reference_mcm_d']+=1.
     with patch('norway.maintenance_workflow.workbook_references',return_value=references):
         result=calculate(snapshot, book, dates)
     assert not result['accounting']['complete_known_adjustment']

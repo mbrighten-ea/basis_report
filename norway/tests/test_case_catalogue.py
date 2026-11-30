@@ -139,6 +139,48 @@ class AcceptanceCatalogue(unittest.TestCase):
         e=example(forecast=10.35)
         self.assertEqual(run(e)['decision']['selected_case'],'workbook')
 
+    def test_consistent_reported_levels_support_changes_in_both_directions(self):
+        for forecast,expected in ((8.,2.),(12.,-2.)):
+            e=example([10.]*32,forecast=forecast)
+            decision=run(e)['decision']
+            self.assertEqual(decision['selected_case'],'reported-operating-adjustment')
+            self.assertEqual(decision['suggested_change_mcm_d'],expected)
+            selected=next(case for case in decision['cases'] if case['id']==decision['selected_case'])
+            self.assertEqual(selected['estimated_months'],[])
+            self.assertIn('not proof',selected['counter_evidence'][0])
+
+    def test_nearest_consistent_reference_not_extreme_or_national_target(self):
+        e=example([8.+index*.05 for index in range(32)],forecast=7.)
+        decision=run(e)['decision']
+        selected=next(case for case in decision['cases'] if case['id']==decision['selected_case'])
+        self.assertEqual(selected['id'],'reported-operating-adjustment')
+        self.assertAlmostEqual(selected['forecast_mcm_d'],9.5)
+        for total in (-100.,0.,100.):
+            e[4]['forecast_mcm_d']=total
+            self.assertEqual(run(e)['decision']['suggested_forecast_mcm_d'],9.5)
+
+    def test_estimated_or_stale_history_cannot_establish_operating_adjustment(self):
+        for dependence in ('source_type','independent_observation'):
+            e=example([10.]*32,forecast=8.)
+            for point in e[2]['history']:
+                point[dependence]='Estimated actuals' if dependence=='source_type' else False
+            self.assertEqual(run(e)['decision']['suggested_change_mcm_d'],0.)
+        e=example([10.]*32,forecast=8.)
+        e[2]['history']=e[2]['history'][:-2]
+        self.assertEqual(run(e)['decision']['suggested_change_mcm_d'],0.)
+
+    def test_broad_recommendation_preserves_manual_seasonal_and_recovery_judgements(self):
+        for family in ('historical seasonal average','manual or bespoke growth assumption',
+                'unresolved custom construction','specialised model'):
+            e=example([10.]*32,forecast=8.)
+            e[1]['forecast_construction']=family
+            self.assertEqual(run(e)['decision']['suggested_change_mcm_d'],0.)
+        e=example([10.]*32,forecast=8.)
+        e[1]['existing_manual_mcm_d']=-2.
+        self.assertEqual(run(e)['decision']['suggested_change_mcm_d'],0.)
+        e=example([10.]*30+[5.,5.],forecast=10.)
+        self.assertEqual(run(e)['decision']['suggested_change_mcm_d'],0.)
+
     def test_P01_core_repair_retains_unequal_manual_offsets(self):
         e=example(forecast=7.)
         e[0]['profile_diagnostics']={'forecast_profile':{'isolated_forecast_dip':True,

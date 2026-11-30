@@ -186,7 +186,7 @@ def rank(fields,records,options,target):
     for record in records:
         col=record['column']
         choices,excluded=(directional_cases(by_col[col],record,options.get(col),direction) if production.numeric(target) else
-            ([],['Maintenance-adjusted requirement incomplete; optional balancing withheld']))
+            ([],['Field ranges are independent of the unavailable monthly target; optional balancing withheld']))
         candidates.extend(choices)
         maximum=max(choices,key=lambda c:direction*c['maximum_change_mcm_d'])['maximum_change_mcm_d'] if choices else None
         inventory.append({'column':col,'field':record['field'],'direction':direction,

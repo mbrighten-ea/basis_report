@@ -4,8 +4,9 @@ Active Production methodology: [Norway dashboard specification](NORWAY_DASHBOARD
 
 Live actuals are **enabled** for the nominated daily Shooju aggregate, validated
 empirically against the dashboard's existing Gassco-scope Tracking measure.
-This does not establish wider NPD saleable-production scope. No live field series
-is enabled. Descriptive metadata is advisory; unknown gas-day, destination and
+This does not establish wider NPD saleable-production scope. Monthly field
+observations are also enabled through the separate NPD/Shooju boundary below.
+Descriptive metadata is advisory; unknown gas-day, destination and
 publication characteristics remain unverified.
 
 | Value / source | Definition, frequency, units | Current use / outstanding evidence |
@@ -17,7 +18,7 @@ publication characteristics remain unverified.
 | `teams\natural_gas\EUR\NO\gassco_total` | Monthly bcm **forecast**, energy_aspects; exports / gas supply to Europe | Publication check only, unsuitable for daily observed production. |
 | `teams\natural_gas\EUR\NO\production_total` | Monthly bcm production series | Not a verified daily actual. |
 | `NPD\monthly_total\Gas - saleable` | Monthly saleable production bcm, Norwegian Petroleum Directorate | Compatible reported monthly production definition, different national boundary/frequency from pipeline deliveries. Not substituted into daily chart. |
-| `npd\monthly_by_field\marketed_production*`, `Gas - saleable` aspect | NPD monthly field saleable production bcm; field ID, units and observation month required | Existing `NPD_raw` historical observations retained. No new live field switch: exact field identity and publication-vintage matches not established by this bounded audit. September/October workbook formula estimates remain estimates. |
+| `NPD\monthly_by_field\marketed_production`, `gas-saleable` aspect | NPD monthly field saleable production bcm, accessed through Shooju | Enabled for exact provider field identities and complete workbook-mapped groups. Completed-month observations replace corresponding workbook estimates; missing mappings retain explicitly labelled workbook evidence. No substitution into the national daily actuals. |
 | Saved Gassco events and daily maintenance profiles | Capacity restrictions, independent cutoff | Existing Maintenance page and workbook-derived calendar unchanged. Capacity is not observed lost gas. |
 | Flows / Reviews | Original flows workbook formulas / saved immutable run evidence | Protected flow arithmetic unchanged. Saved replay has no provider reads. |
 
@@ -57,6 +58,35 @@ The original frozen review retains its original maintenance/actuals vintage and
 **336.974909 / -0.899265 mcm/d** outlook/target. See the dated comparison,
 immutable actuals capture and before/after demonstration in
 `outputs/norway_review/actuals-alignment_20261104-01/`.
+
+## Monthly field observations (26 November 2026)
+
+`norway/field_actuals.py` uses the established marketed-production catalogue,
+restricted to field-level natural gas in bcm. Returned SIDs, monthly frequency,
+actual lifecycle, Norway geography and saleable-gas aspect are checked before
+use. Source monthly bcm is converted to mcm/d using that month's calendar days.
+All members of an existing workbook field/group mapping must be present for
+each aggregated month; missing values are never replaced by zero. The current
+review month, future months and explicit forecast-start periods are excluded.
+
+The opening actuals request loads fields once per session/date context;
+**Refresh actuals** explicitly retries both boundaries. Navigation and field
+edits do not issue new provider calls. Source errors retain dated source evidence
+and disclose the fallback. Saved replays do not fetch. Source-content changes
+invalidate field recommendations while retaining the original workbook baseline.
+
+The live read at 10:26 UTC on 26 November returned 139 field identities.
+Duva's latest reported observation was September 2026: 0.102757 bcm,
+or 3.4252333333333334 mcm/d, from
+`NPD\monthly_by_field\marketed_production\duva\gas-saleable`.
+Its October workbook value, 3.1535761486627827 mcm/d, remains a non-independent
+workbook estimate/last forecast. Field history text and hover identify these
+separately, including whether reported values came from Shooju or the workbook's
+dated `NPD_raw` cache. Retrieval/storage-as-of timestamps are retained; original
+publication vintages and finality are not inferred from the word "actual".
+The chart legend now calls modelled history **Workbook estimates**, not
+"Estimated actuals". August values for Duva, Dvalin and Troll matched the
+workbook's NPD raw volumes exactly in the bounded overlap spot-check.
 
 ## Behaviour
 

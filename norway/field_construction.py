@@ -33,7 +33,7 @@ def component_columns(book, row):
             for line in rows:
                 for address in line:
                     col = re.sub(r'\d+','',address)
-                    if address == col+str(row) and col not in production.AGGREGATES:
+                    if address == col+str(row) and col not in production.aggregate_columns(book):
                         found.add(col)
     return sorted(found,key=lambda x:(len(x),x))
 
@@ -94,7 +94,8 @@ def aggregate_coefficients(book, row, columns):
             factor=node[3][1] if node[1]=='*' else 1/node[3][1]
             return {c:v*factor for c,v in expand(node[2],stack).items()}
         raise ValueError('Unsupported aggregate coefficient construction')
-    return expand(tree(cell(book,SHEET,f'HN{row}',True)),(f'HN{row}',))
+    address=production.forecast_address(book,row)
+    return expand(tree(cell(book,SHEET,address,True)),(address,))
 
 
 def reproduce(book, row, field, boundary_overrides=None):
@@ -186,7 +187,7 @@ def raw_scope(book, col, model_rows, source_columns):
     return [name] if name in source_columns else []
 
 
-def source_evidence(book, month, as_of, fields, knowledge):
+def source_evidence(book, month, as_of, fields, knowledge, shooju=None):
     columns,dates=profiles.monthly_source_index(book)
     model_rows={cell(book,SHEET,f'E{r}')[:7]:r for r in range(24,650)
         if isinstance(cell(book,SHEET,f'E{r}'),str) and re.match(r'^\d{4}-\d{2}-\d{2}',cell(book,SHEET,f'E{r}'))
@@ -216,7 +217,7 @@ def source_evidence(book, month, as_of, fields, knowledge):
             rate=sum(values)*1000/days
             mr=model_rows.get(date[:7]); cached=cell(book,SHEET,col+str(mr)) if mr else None
             history.append({'month':date[:7],'mcm_d':rate,'volume_bcm':sum(values),
-                'source_type':'Reported actuals','independent_observation':True,
+                'source_type':'Reported actuals','independent_observation':True,'observation_source':'Workbook NPD_raw cache',
                 'source_cells':['NPD_raw!'+a for a in addresses_], 'quality':'unverified',
                 'publication_verified':all(stamps),'model_cell':f'{SHEET}!{col}{mr}' if mr else None,
                 'model_value':cached,'model_state':'missing' if cached is None else 'numeric',
@@ -248,10 +249,14 @@ def source_evidence(book, month, as_of, fields, knowledge):
                     differences.append({'field':field['field'],'column':field['column'],'cached_value':point['model_value'],
                         'model_state':point['model_state'],'raw_mcm_d':point['mcm_d'],'model_minus_raw_mcm_d':contribution-point['mcm_d']})
     total=cell(book,SHEET,'H'+str(model_rows[latest])) if latest in model_rows else None
-    return inventory,{'month':latest,'unmapped_positive_sources':unmatched,'duplicate_source_mappings':duplicates,
+    coverage={'month':latest,'unmapped_positive_sources':unmatched,'duplicate_source_mappings':duplicates,
         'raw_sum_mcm_d':raw_total,'workbook_H_mcm_d':total,'workbook_minus_raw_mcm_d':total-raw_total if production.numeric(total) else None,
         'mapped_component_differences':differences,
         'source_to_components':reverse,'component_to_sources':{c:v['scope'] for c,v in inventory.items()}}
+    if shooju is not None:
+        from . import field_actuals
+        inventory={column:field_actuals.merge(source,shooju,book,column,model_rows) for column,source in inventory.items()}
+    return inventory,coverage
 
 
 def completed_estimates(book, col, model_rows, month, reported):

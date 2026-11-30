@@ -3,13 +3,102 @@
 One attempt per source/date context in a dashboard session. Navigation and failed
 reruns cannot start a request loop; an explicit retry is available on failure.
 """
-from . import maintenance, sources, performance
+from functools import lru_cache
+import hashlib
+import json
+from pathlib import Path
+
+from . import maintenance, maintenance_workflow, sources, performance
 from .workbooks import opened
 
+# Captured at import so a test patch of maintenance_workflow.calculate is
+# detected and its stub output is never written to the persistent cache.
+GENUINE_CALCULATE = maintenance_workflow.calculate
+
 VERSION = 'maintenance-load-4'
-WORKFLOW_CONTEXT_VERSION = 'physical-workflow-4'
+WORKFLOW_CONTEXT_VERSION = 'physical-workflow-7'
 
 
+def verified_notice_snapshot(snapshot, month, as_of):
+    from .analysis.maintenance_shadow_inputs import utc_timestamp
+    events = (snapshot or {}).get('events') or {}
+    cutoff = events.get('source_asof_query') or events.get('cutoff') or (snapshot or {}).get('as_of')
+    return bool(events.get('forecast_month') == month and events.get('records')
+        and events.get('retrieved_at') and cutoff and utc_timestamp(cutoff) <= utc_timestamp(as_of))
+
+
+def notice_cache(state, identity, month, as_of):
+    import hashlib
+    import json
+    from .workbooks import state_path
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    folder = state_path(state) / 'source_cache' / 'operational' / key
+    paths = sorted(folder.glob('*.json'), reverse=True)
+    latest_invalid = False
+    for index, path in enumerate(paths):
+        record = json.loads(path.read_text(encoding='utf-8'))
+        snapshot = record.get('data')
+        valid = record.get('identity') == identity and verified_notice_snapshot(snapshot, month, as_of)
+        if index == 0:
+            latest_invalid = not valid
+        if valid:
+            return snapshot, latest_invalid
+    return None, latest_invalid
+
+
+@lru_cache(maxsize=4)
+def _source_digest(signature):
+    digest = hashlib.sha256()
+    for name, _, _ in signature:
+        path = Path(name)
+        digest.update(path.parent.name.encode() + b'/' + path.name.encode() + b'\0' + path.read_bytes())
+    return digest.hexdigest()
+
+
+def calculation_code_identity():
+    """Hash of the norway and norway/analysis Python sources (~0.04 s).
+
+    review.code_version() covers norway/*.py only, but the workflow also relies
+    on norway/analysis/*.py. Any edit to either invalidates saved calculations.
+    Size/mtime select the memoised content hash; content is still hashed.
+    """
+    package = Path(__file__).parent
+    paths = sorted([*package.glob('*.py'), *(package / 'analysis').glob('*.py')])
+    return _source_digest(tuple((str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in paths))
+
+
+def calculate_workflow(state, snapshot, book, registration_id, observed_dates):
+    """Reuse an identical pure calculation from an earlier dashboard session.
+
+    maintenance_workflow.calculate depends only on the notice snapshot, the
+    production workbook and the observed dates. The key hashes all three plus
+    the code, so a new notice capture, workbook, actuals window or code change
+    always recalculates. Entries are append-only, like the source cache.
+    """
+    from . import maintenance_workflow, production_actuals
+    from .workbooks import publish_json, read_saved_json, state_path
+    calculator = maintenance_workflow.calculate
+    genuine = calculator is GENUINE_CALCULATE
+    key = production_actuals.identity({'version': maintenance_workflow.VERSION, 'snapshot': snapshot,
+        'registration_id': registration_id, 'observed_dates': observed_dates, 'code': calculation_code_identity()})
+    path = state_path(state) / 'workflow_cache' / (key + '.json')
+    if genuine:
+        with performance.measure('maintenance.saved_calculation'):
+            saved = read_saved_json(path)
+        if saved is not None and saved.get('schema_version') == maintenance_workflow.VERSION:
+            return saved
+    with performance.measure('maintenance.calculate'):
+        workflow = calculator(snapshot, book, observed_dates)
+    # Never persist a substituted (e.g. test-stubbed) or incomplete result.
+    # Offline replays and tests may reuse saved entries but never add to the store.
+    if (not genuine or workflow.get('schema_version') != maintenance_workflow.VERSION
+            or not sources.network_allowed()):
+        return workflow
+    publish_json(path, workflow)
+    return workflow
+
+
+@performance.timed('maintenance.workflow')
 def workflow_context(state, bundle, book, attempts, *, retry=False, live=True):
     """One bounded current-month capture, then pure assembly; no widget I/O loop.
 
@@ -45,13 +134,16 @@ def workflow_context(state, bundle, book, attempts, *, retry=False, live=True):
                         'actuals_retrieved_at': bundle.get('actuals_snapshot', {}).get('retrieved_at')}}
         return {**bundle, 'maintenance_workflow': workflow,
                 'run_id': production_actuals.identity({'parent': bundle['run_id'], 'workflow': workflow})}
-    result = deepcopy(bundle)
+    result = {**bundle, 'production': dict(bundle['production'])}
     fallback = result.get('maintenance_snapshot')
-    if fallback:
-        events = fallback['events']
-        notice_cutoff = events.get('source_asof_query') or events.get('cutoff') or fallback['as_of']
-        if events.get('forecast_month') != bundle['reporting_month'] or utc_timestamp(notice_cutoff) > utc_timestamp(as_of):
-            fallback = None
+    if not verified_notice_snapshot(fallback, bundle['reporting_month'], as_of):
+        fallback = None
+    with performance.measure('maintenance.notice_cache'):
+        saved, latest_invalid = notice_cache(state, identity, bundle['reporting_month'], as_of)
+    if saved and (fallback is None or utc_timestamp(saved['events'].get('source_asof_query')
+            or saved['events'].get('cutoff') or saved['as_of']) > utc_timestamp(
+                fallback['events'].get('source_asof_query') or fallback['events'].get('cutoff') or fallback['as_of'])):
+        fallback = saved
     if fallback is None:
         # Keep the reviewed mappings and historical reference inventory for the
         # loader. Research notices are not evidence of current schedule coverage.
@@ -63,20 +155,29 @@ def workflow_context(state, bundle, book, attempts, *, retry=False, live=True):
     attempt = allow and (retry or key not in attempts)
     if attempt:
         attempts.add(key)
+    def capture_notices():
+        snapshot = refresh_snapshot(as_of, bundle['reporting_month'], fallback=fallback, include_dismissed=True)
+        if not verified_notice_snapshot(snapshot, bundle['reporting_month'], as_of):
+            raise ValueError('Maintenance refresh returned no verified notice capture')
+        return snapshot
+
     with sources.read_policy(attempt):
         captured = sources.cached_read(state, 'operational', identity,
-            lambda: refresh_snapshot(as_of, bundle['reporting_month'], fallback=fallback, include_dismissed=True), retry)
-    snapshot = captured.get('data') or fallback
+            capture_notices, retry or latest_invalid)
+    available = verified_notice_snapshot(captured.get('data'), bundle['reporting_month'], as_of)
+    snapshot = captured['data'] if available else fallback
     if snapshot['month'] != bundle['reporting_month']:
         snapshot = {**snapshot, 'month': bundle['reporting_month']}
     result['maintenance_snapshot'] = snapshot
-    workflow = maintenance_workflow.calculate(snapshot, book, observed_dates)
+    # The registration ID is the SHA-256 of both workbook hashes, so it
+    # identifies the exact production workbook content used by the calculation.
+    workflow = calculate_workflow(state, snapshot, book, bundle['registration_id'], observed_dates)
     events = snapshot['events']
     workflow.update(context=list(context), analysis_at=now,
         refresh_outcome={k:v for k,v in captured.items() if k != 'data'},
         source_context={'maintenance_as_of': (events.get('source_asof_query') or events.get('cutoff') or snapshot['as_of']) if events['records'] else None,
             'maintenance_retrieved_at': events['retrieved_at'] if events['records'] else None,
-            'maintenance_fallback': events.get('fallback') or not captured.get('data'),
+            'maintenance_fallback': bool(events.get('fallback') or not available),
             'notice_snapshot_id': production_actuals.identity(events['records']) if events['records'] else None,
             'workbook_sources': deepcopy(bundle['sources']), 'actuals_retrieved_at': bundle.get('actuals_snapshot', {}).get('retrieved_at'),
             'actuals_cutoff': diagnostics['data_as_of'],

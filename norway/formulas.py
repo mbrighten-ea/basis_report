@@ -84,7 +84,11 @@ def references(node):
     return []
 
 
+@lru_cache(maxsize=16384)
 def addresses(reference, default_sheet):
+    # Pure and called thousands of times per review (each formula reference is
+    # re-expanded on every evaluation). Tuples keep the shared cached grid
+    # immutable; callers only iterate and index it.
     if '!' in reference:
         sheet, reference = reference.rsplit('!', 1)
         sheet = sheet.strip("'").replace("''", "'")
@@ -96,7 +100,7 @@ def addresses(reference, default_sheet):
     a, b, c, d = range_boundaries(reference)
     if (c - a + 1) * (d - b + 1) > 200000:
         raise Unverified('Range too large')
-    return sheet, [[f'{get_column_letter(col)}{row}' for col in range(a, c + 1)] for row in range(b, d + 1)]
+    return sheet, tuple(tuple(f'{get_column_letter(col)}{row}' for col in range(a, c + 1)) for row in range(b, d + 1))
 
 
 def flatten(value):

@@ -53,7 +53,7 @@ def observation_context(books, month):
     if not complete:
         raise ValueError('No complete consecutive daily actual observations from month start for '+month)
     actual = sum(r['total'] for r in complete)/len(complete)
-    hp = cell(books['production'],production.SHEET,f'HP{pr}')
+    hp = cell(books['production'],production.SHEET,production.actuals_address(books['production'],pr))
     return {'latest_complete_actual_date':complete[-1]['date'], 'complete_observation_count':len(complete),
         'production_row':pr,'flows_row':fr,'detected_actual_mtd_mcm_d':actual,
         'production_mtd_matches_tracking':abs(hp-actual)<1e-8 if production.numeric(hp) else None,

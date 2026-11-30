@@ -5,9 +5,31 @@ exposes this workflow's known-loss calculation, asset capacity schedules and
 vintage comparisons to Python consumers. See the [model checkpoint](maintenance-model/STATUS.md)
 for the retained replay and forecasting evidence.
 
+## 27 November 2026 robust adjustment
+
+The D7A treatment now admits duration-only revisions of reviewed events
+automatically. The seven-feed reference is the validated current workbook
+total, not the approval-time 14.681454 mcm/d. Troll `2026-380` revision 002
+uses its notified 17.0 mcm/d unavailable capacity provisionally, with the
+16.0 sensitivity. The rules and the uncertainty classes are in the
+[shadow contract](maintenance-shadow-contract.md#input-uncertainty-classes-27-november-recommendation).
+Decisions and evidence are in `STATUS.md`.
+
+## 26 November 2026 approved scope extension
+
+The analyst approved the same conditional D7A local-feed assumption for
+Sleipner `2026-379` revision 002: 6.1 mcm/d unavailable from 24 November
+05:00 UTC to 26 November 05:00 UTC, with technical capacity 13.2 and
+available capacity 7.1 mcm/d. The workflow admits this exact notice alongside
+`2026-378` revision 001, using the existing interval and overlap engine.
+Dates, capacities, revisions and the seven-feed reference are checked before
+applying the assumption. Unreviewed changes remain unresolved. Meter and
+gas-volume attribution remain conditional; transit remains excluded.
+See the [dashboard checkpoint](norwegian-review.md) for the current calculation.
+
 ## 23 November 2026 dashboard follow-up
 
-**Current decision.** The analyst approved D7A for Sleipner notice `2026-378`
+**Decision at that checkpoint.** The analyst approved D7A for Sleipner notice `2026-378`
 revision 001 for decision support. The conditional November waterfall now
 includes this stream. The source trace and the block described below record
 the review before approval.

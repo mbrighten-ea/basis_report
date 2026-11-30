@@ -239,12 +239,13 @@ def test_current_capture_dashboard_interactions_preserve_calculations(pinned, wi
                 production=next(chart for chart in charts if chart['data'][0]['name']=='Daily production')
                 traces={trace['name']:trace for trace in production['data']}
                 forecast=bridge['workbook_forecast_mcm_d']
-                metrics={metric.label:metric.value for metric in app.metric}
-                assert metrics['Actual MTD']==f"{bridge['current_mtd_mcm_d']:.2f} mcm/d"
-                assert metrics['Workbook forecast']==f'{forecast:.2f} mcm/d'
+                # The 26 Nov simplification replaced four KPI metrics with one context
+                # line (3 s.f.); the maintenance outlook is checked via its chart trace.
+                headline=[item.value for item in app.markdown if item.value.startswith('Workbook forecast **')]
+                assert headline==[' · '.join(label+' **'+ui.analytical_number(value)+' mcm/d**' for label,value in (
+                    ('Workbook forecast',forecast),('Actual MTD',bridge['current_mtd_mcm_d']),
+                    (ui.FIELD_SCENARIO_LABEL,forecast+selected)))]
                 revision=(313.19-281.30)/22 if with_d7a and actuals_refreshes else 0.
-                assert metrics[ui.MAINTENANCE_OUTLOOK_LABEL]==f'{outlook+revision:.2f} mcm/d'
-                assert metrics[ui.FIELD_SCENARIO_LABEL]==f'{forecast+selected:.2f} mcm/d'
                 assert traces[ui.MAINTENANCE_OUTLOOK_LABEL]['y']==pytest.approx([outlook+revision]*2)
                 assert traces['Workbook forecast']['y']==[forecast]*2
                 assert traces['MTD average']['y'][-1]==pytest.approx(bridge['current_mtd_mcm_d'])
@@ -271,14 +272,17 @@ def test_current_capture_dashboard_interactions_preserve_calculations(pinned, wi
                     assert workflow['source_context']['notice_snapshot_id']==prior['source_context']['notice_snapshot_id']
                     assert bridge['workbook_forecast_mcm_d']==pytest.approx(320.204301972)
                     assert bridge['current_mtd_mcm_d']==pytest.approx(320.621818182+revision)
-                    if revision:
-                        assert any('281.30 to 313.19 mcm/d' in item.value for item in app.caption)
                 else:
                     assert profile==pinned['maintenance']['accounting']['daily_loss_mcm_d']
-                assert any('changes in expected full-month production relative to MTD conditions' in item.value
-                           for item in app.caption)
 
             assert_display(0.)
+            # The MTD-conditions qualification now lives in the lazily computed
+            # Assumptions & sources disclosure (26 Nov simplification).
+            app.session_state['production_evidence']=True
+            app.run()
+            assert any('Full-month changes relative to MTD conditions' in item.value for item in app.caption)
+            app.session_state['production_evidence']=False
+            app.run()
             if with_d7a:
                 model=lambda: app.session_state['scenario_drafts'][app.session_state['active_draft_scope']]
                 package=app.session_state['_review_context'][1]['production']['recommended_package']
@@ -320,6 +324,13 @@ def test_current_capture_dashboard_interactions_preserve_calculations(pinned, wi
             next(button for button in app.button if button.label=='Refresh actuals').click().run()
             assert len(actuals_refreshes)==1
             assert_display(0.)
+            if with_d7a:
+                # The same-window revision is disclosed in Assumptions & sources.
+                app.session_state['production_evidence']=True
+                app.run()
+                assert any('2026-11-22 (281.30 to 313.19 mcm/d)' in item.value for item in app.caption)
+                app.session_state['production_evidence']=False
+                app.run()
             next(button for button in app.button if button.label=='Refresh maintenance').click().run()
             assert source_read.call_count==initial_reads+1
             assert_display(0.)

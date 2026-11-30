@@ -54,9 +54,10 @@ def simulate(book,row,fields,choices,options,diagnostics):
             'excel_mapping':option.get('excel_mapping')})
     if not candidate_rules.joint_capacity_supported(evaluations):raise ValueError('Selected fields exceed verified shared-facility capacity')
     after=production.downstream(book,row,overrides,include_publication=False)
+    forecast_cell=production.forecast_address(book,row)
     return {'kind':'production','changes':[],'net_field_overrides':overrides,
         'predicted_cells':{production.SHEET+'!'+a:v for a,v in {**after,**overrides}.items()},
-        'gassco_mcm_d':after['HN'+str(row)],'gassco_change_mcm_d':after['HN'+str(row)]-baseline['recalculated']['HN'+str(row)],
+        'gassco_mcm_d':after[forecast_cell],'gassco_change_mcm_d':after[forecast_cell]-baseline['recalculated'][forecast_cell],
         'field_assumptions':assumptions,'field_evaluations':evaluations,'scenario_accounting':VERSION,
         'verification':'Unique net field outputs with exact national aggregate formulas; workbook inputs untouched',
         'joint_feasibility':'Verified shared dependencies checked; unquantified operating headroom remains conditional',

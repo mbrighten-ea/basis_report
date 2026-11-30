@@ -121,12 +121,84 @@ actuals continue through the established loaders. Future-unknown historical
 inputs remain in `bundle['maintenance']`; they are not the known-loss profile.
 
 For Sleipner `2026-378` revision 001, the analyst approved the local D7A
-marketed-feed assumption for the reviewed 22–23 November interval. On a
-match, the notice exposes `conditional_mapping`, `assumed_fields`,
+marketed-feed assumption for the reviewed 22–23 November interval. On
+26 November, approval extended to `2026-379` revision 002 for its reviewed
+24–26 November interval and 6.1 mcm/d unavailable capacity. On a match, the
+notice exposes `conditional_mapping`, `assumed_fields`,
 `normal_throughput_mcm_d` and `alpha`. The waterfall carries the assumption
 in `material_assumptions`. Use the stream ledger for its conditional loss.
 `physical_reason` records the unresolved meter and volume basis, and confirmed
 physical attribution stays null. Earlier snapshots retain their original scope.
+
+**Duration-only revisions (27 November decision).** Each reviewed entry is
+the anchor of its event. A captured Sleipner restriction keeps the D7A
+treatment when all of the following hold:
+
+- it belongs to a reviewed event;
+- it has the same affected asset;
+- its revision is not earlier than the reviewed one;
+- it has the same start;
+- its technical, unavailable and available capacities are the same and constant.
+
+Only the end may differ. The interval engine then recalculates the loss from
+the notified hours, as for any notice. No new revision entry is added.
+Admitted notices expose `d7a_reviewed_revision`, `d7a_reviewed_end_utc` and
+`d7a_duration_revised`. Any of the following still leaves Sleipner
+unresolved, and the warning names the change against the anchor:
+
+- a different start (a new outage period);
+- a capacity change;
+- an earlier revision;
+- a new event or a missing capacity series.
+
+The rule is all-or-nothing across the node's restrictions, as before. The
+merged interval engine applies the lowest available capacity per hour, so
+overlapping revisions or sibling notices are never added twice, and only
+hours inside the reporting month count.
+
+**Uncertain duration.** When an active admitted notice's source remark states
+an uncertain duration, its central loss uses the notified end. The workflow
+adds an `input_sensitivities` entry (`kind: uncertain_duration`). The entry
+holds the monthly-loss and adjustment-target change if the same restriction
+continued to month end, with every other stream held fixed. This bound is
+disclosed; it never replaces the notified end. For a Nyhamna feed, the entry
+covers that feed's own stream only.
+
+**Workbook reference.** The D7A reference is the current workbook's
+seven-feed total (`SLEIPNER`, `GUNGNE`, `GUDRUN`, `SIGYN`, `GINA KROG`,
+`UTGARD`, `EIRIN`), found by the row-23 field names. It has no fixed value or
+column. `maintenance_workflow.d7a_reference_issues` requires every feed to:
+
+- be present;
+- be a finite, non-negative mcm/d rate for the reporting month;
+- come from a distinct column;
+- enter the national aggregate formula exactly once (coefficient 1).
+
+Any failure leaves Sleipner unresolved and names the feed. The value was
+14.681454 mcm/d at approval (Eirin hard-coded 1.438). In the 27 November
+workbook it is 14.265169 mcm/d, because Eirin moved from column GR to GT and
+became the depletion formula `INDEX('Depletion Profiles'…)*GT$12`, giving
+1.021715 mcm/d. The trace reproduces the formula exactly, and no
+maintenance term is neutralised.
+
+**Provisional capacity inconsistency (27 November decision, one notice).**
+Troll `2026-380` revision 002 notifies technical 137.3, available 121.3 and
+unavailable 17.0 mcm/d (137.3 − 121.3 = 16.0). By explicit analyst decision,
+`PROVISIONAL_CAPACITY` admits this event and asset only. All of these must
+hold:
+
+- units are mcm/d;
+- the timezone is Europe/Oslo;
+- hours are aligned across the three series;
+- every value is exactly the authorised triplet.
+
+The central basis is the notified unavailable capacity (A = C − U = 120.3).
+The notice carries `capacity_status: Provisional: source capacity identity
+inconsistent` and a `source_inconsistency` record. A
+`kind: source_inconsistency` sensitivity gives the effect of the alternative
+16.0 basis. The warning is also carried in `material_assumptions`. This is
+not a rule that the larger loss is correct. Any other identity failure, or
+changed values for this notice, remains unresolved.
 
 For other single-field production points in the network mapping, the workflow
 can use the mapped field's workbook rate or historical capability and the
@@ -230,6 +302,24 @@ encoded with the exact existing field mapping and classification. It does not
 establish an observed binding response or accuracy. The current physical estimate
 is available, so fallback is not selected. No previously unknown November node
 becomes covered. A benchmark at an incompatible node is never a fallback.
+
+### Input uncertainty classes (27 November recommendation)
+
+Notice and workbook inputs fall into three classes. The national monthly
+adjustment behaves as follows in each:
+
+| Class | Examples | Treatment | National adjustment |
+| --- | --- | --- | --- |
+| Routine, resolved under the accepted method | Duration-only revision of a reviewed event; reissue with identical content; workbook reference recalculated from the validated named feeds | Automatic; disclosed on the notice (`d7a_duration_revised`, reference value and source cells) | Shown normally |
+| Quantifiable source inconsistency | `2026-380`: C − A ≠ U with constant, aligned values; an "uncertain duration" remark on an admitted notice | Central value plus a bounded sensitivity in `input_sensitivities`, with the warning retained. A central basis for an inconsistent notice needs an explicit per-notice decision (`PROVISIONAL_CAPACITY`) | Shown, labelled provisional, with the sensitivity of the target |
+| Genuinely unresolved | Unknown production stream; start or capacity change outside a reviewed scope; incomplete or misaligned triplet; feed reference missing or outside the aggregate; other identity failures | Node `unknown` with the named input | Target, outlook and residual withheld; never zero |
+
+A general rule for the second class remains a methodology decision. An example
+would be "always take the notified unavailable capacity when a constant
+identity gap is at most X". No such rule is implemented, and each
+inconsistent notice still needs its own decision. The existing aggregation
+policy is unchanged: any unresolved active production restriction withholds
+the national target.
 
 An unresolved capacity record, wrong month, invalid C/A envelope, incompatible
 production metadata or failed calculation with throughput still present prevents

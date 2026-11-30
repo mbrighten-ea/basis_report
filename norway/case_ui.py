@@ -111,14 +111,18 @@ def recommendation_points(field,record,row,allocation=None,compact=False):
             'No material compatible change is selected for the national target.'))
     observations=[]
     source=evidence['source']
-    for key,label in (('history','reported'),('estimated_history','workbook estimate')):
+    for key,label in (('history','reported'),('estimated_history','workbook estimate / last forecast; not reported')):
         history=sorted(source.get(key,[]),key=lambda p:p['month'])
         if history:
             point=history[-1]
-            observations.append(pd.Timestamp(point['month']).strftime('%b %Y')+' '+number(point['mcm_d'])+' mcm/d ('+label+')')
+            origin=point.get('observation_source')
+            observations.append(pd.Timestamp(point['month']).strftime('%b %Y')+' '+number(point['mcm_d'])+' mcm/d ('+
+                label+('; '+origin if origin else '')+')')
     if observations:
         points.append('**History:** '+'; '.join(observations)+'.'+
             (' Estimates do not independently confirm interruption or recovery.' if source.get('estimated_history') else ''))
+        if source.get('actuals_source_status') and 'unavailable' in source['actuals_source_status']:
+            points[-1]+=' '+source['actuals_source_status']+'.'
     ranges=decision.get('adjustment_ranges',{})
     inspect_only=not ranges.get('executable_control_range')
     endpoint='investigative_endpoint_mcm_d' if inspect_only else 'change_mcm_d'
@@ -151,7 +155,7 @@ def history(field,record,bundle,analyst=None,package=None):
     suggested=(package or {}).get('selected_forecasts',{}).get(field['column'])
     ui.plot(field_evidence.monthly_chart(field,bundle['reporting_month'],record,analyst,package_value=suggested,
             package_role='Suggested scenario · independent correction' if allocated and allocated.get('role')=='independent forecast correction' else 'Suggested scenario · optional balancing'),
-        'Reported actuals, provisional estimates, workbook forecast and one-month suggested and selected scenarios; later forecasts remain the workbook values')
+        'Reported actuals, workbook estimates, workbook forecast and one-month suggested and selected scenarios; later forecasts remain the workbook values')
 
 
 def recommendations(field,record,package=None):
@@ -169,7 +173,10 @@ def recommendations(field,record,package=None):
 def technical_details(field,record,bundle,analyst=None,package=None):
     allocated=(package or {}).get('allocations',{}).get(field['column'])
     row=next((r for r in (package or {}).get('inventory',[]) if r['column']==field['column']),{})
-    with st.expander('Evidence & technical details'):
+    evidence = st.expander('Evidence & technical details', on_change='rerun', key='field_evidence')
+    if not evidence.open:
+        return
+    with evidence:
         st.markdown('\n'.join('- '+point for point in recommendation_points(field,record,row,allocated)))
         directional=row.get('directional_suggested_change_mcm_d')
         if production.numeric(directional):

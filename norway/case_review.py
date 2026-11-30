@@ -11,9 +11,10 @@ import statistics
 from . import production, field_ranges
 from .field_construction import month_index
 
-VERSION='net-field-evidence-ranges-5'
+VERSION='net-field-evidence-ranges-6'
 DEFAULTS={'trend_windows':[3,6,12],'minimum_seasonal_years':2,
-    'profile_dip_ratio':0.8,'maximum_source_lag_months':6,'plateau_mad_multiplier':2.}
+    'profile_dip_ratio':0.8,'maximum_source_lag_months':6,'plateau_mad_multiplier':2.,
+    'recommendation_source_lag_months':3}
 
 
 def configuration_identity(config=None):
@@ -155,6 +156,26 @@ def integrated_rate(daily_rates,month):
 
 def capacity_loss(unavailable,headroom):
     return max(0.,unavailable-headroom) if production.numeric(unavailable) and production.numeric(headroom) and unavailable>=0 and headroom>=0 else None
+
+
+def operating_adjustment(source,month,facts,config,value):
+    reported=[point for point in source['history'] if point.get('source_type')!='Estimated actuals'
+        and point.get('independent_observation',True)]
+    references=operating_references(reported,month,facts,config)
+    lag=references['source_lag_months']
+    if lag is None or lag>config['recommendation_source_lag_months']: return None
+    trends=[reference for reference in references['references'] if reference['id'].startswith('trend-')]
+    median=next((reference for reference in references['references'] if reference['id']=='median-3'),None)
+    if len(trends)<2 or not median: return None
+    evidence=[median,*trends]
+    rates=[reference['value_mcm_d'] for reference in evidence]
+    latest=references['eligible_history'][-1]['mcm_d']
+    if not (all(rate>value+1e-8 for rate in [latest,*rates]) or
+            all(rate<value-1e-8 for rate in [latest,*rates])): return None
+    rate=min(rates,key=lambda rate:abs(rate-value))
+    observed=[point['mcm_d'] for point in references['eligible_history'][-6:]]
+    if not min(observed)<=rate<=max(observed): return None
+    return {'rate_mcm_d':rate,'references':evidence}
 
 
 def review_field(field,construction,source,facts,diagnostics,config=None):
@@ -381,11 +402,23 @@ def review_field(field,construction,source,facts,diagnostics,config=None):
             # Keep a field-specific decline already in the workbook. Overlapping
             # statistical windows do not independently establish a model error.
             central=value; selected='workbook'; status='No change supported'
+        if not selected and not issues and not manual and not loss and family not in (
+                'manual or bespoke growth assumption','unresolved custom construction','historical seasonal average') and not (
+                recovery['ongoing_restrictions'] or recovery['named_interruption_timing'] or
+                refs['operating_behaviour'] in ('commissioning/ramp-up','seasonal/swing operation','structural change')):
+            adjustment=operating_adjustment(source,month,facts,config,value)
+            if adjustment:
+                central=adjustment['rate_mcm_d']; selected='reported-operating-adjustment'; status='Conditional adjustment'
+                case(selected,'operating-reference revision',central,
+                    'Move the one-month net forecast to the nearest consistent reported operating reference; retain the workbook trajectory',
+                    [reference['id']+' uses '+', '.join(reference['months'])+
+                        f" -> {reference['value_mcm_d']:.6f} mcm/d" for reference in adjustment['references']],
+                    ['Overlapping windows are not independent confirmations; a reasonable field adjustment, not proof of workbook error or deliverability'])
+                cases[-1].update(evidence_role='independent operating correction',allocation_eligible=True,
+                    scenario_eligible=True,estimated_months=[])
         if issues:
             central=None; selected=None; status='Investigation only'
         elif not selected and fresh and source['history'] and production.numeric(value):
-            # Alternatives do not imply an identified error. Keep the reproduced
-            # workbook as the central view until independent evidence changes it.
             central=value; selected='workbook'; status='No change supported'
         elif not latest and value==0:
             central=0.; selected='workbook'; status='Outside target / inactive'

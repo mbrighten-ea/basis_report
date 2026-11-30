@@ -8,13 +8,28 @@ from streamlit.testing.v1 import AppTest
 from norway import candidates, performance, production_page, profiles, sources, ui, ui_session
 from norway.tests.test_candidates import fixture as field_fixture
 from norway.tests import test_workbook_refresh as workbook_tests
-from norway.workbooks import ROOT, read_parsed
+from norway.workbooks import ROOT, opened, read_parsed
 
 
 class PerformanceTests(unittest.TestCase):
     setUp = workbook_tests.WorkbookRefreshTests.setUp
     write = workbook_tests.WorkbookRefreshTests.write
     load = workbook_tests.WorkbookRefreshTests.load
+    def test_current_field_evidence_does_not_deserialize_a_second_bundle(self):
+        from copy import deepcopy
+        from norway import field_scenarios
+        bundle,_,_=self.load()
+        with opened(self.state,bundle['registration_id']) as (_,books):
+            active=field_scenarios.method_bundle(bundle,books)
+            before=deepcopy(active)
+            with patch('norway.field_scenarios._method_bundle',side_effect=AssertionError('Unnecessary deserialization')):
+                self.assertIs(field_scenarios.method_bundle(active,books),active)
+            self.assertEqual(active,before)
+            revised={**active,'field_actuals':{'data':{'sources':{'updated':{'points_bcm':{'2026-09':1.}}}}}}
+            with patch('norway.field_scenarios._method_bundle',return_value=revised) as rebuild:
+                self.assertIs(field_scenarios.method_bundle(revised,books),revised)
+                rebuild.assert_called_once()
+
     def test_ordinary_rerun_avoids_hashes_parsing_registration_and_network(self):
         with patch('norway.workbooks.DEFAULT_STATE',self.state),\
              patch('norway.maintenance_loading.load',side_effect=lambda state,bundle,**kw:bundle):
@@ -46,7 +61,7 @@ class PerformanceTests(unittest.TestCase):
             self.assertEqual(self.paths['production'].stat().st_size,stat.st_size)
             app.run(timeout=60)  # No background monitoring during an ordinary interaction.
             self.assertEqual(app.session_state['review_bundle']['registration_id'],original)
-            app.switch_page('flows_page.py').run(timeout=60)
+            app.switch_page('reviews_page.py').run(timeout=60)
             self.assertFalse(app.exception,list(app.exception))
             self.assertEqual(app.session_state['review_bundle']['registration_id'],original)
             self.assertTrue(any('remains pinned' in x.value for x in app.warning))

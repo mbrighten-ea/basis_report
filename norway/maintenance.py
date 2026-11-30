@@ -268,7 +268,7 @@ def field_deductions(book, row, month):
             record.update(verified=verified, recalculated_deduction_mcm_d=recalculated,
                           net_recalculated_mcm_d=net_recalculated, evidence=trace,
                           net_sensitivity_for_minus_one_deduction_mcm_d=field_after - net,
-                          gassco_sensitivity_for_minus_one_deduction_mcm_d=after[f'HN{row}'] - base[f'HN{row}'],
+                          gassco_sensitivity_for_minus_one_deduction_mcm_d=after[production.forecast_address(book,row)] - base[production.forecast_address(book,row)],
                           verification_scope='current deduction/net/aggregate arithmetic; upstream calibration and deliverability cached')
         except (ValueError, TypeError, IndexError, ZeroDivisionError) as exc:
             record['unverified_reason'] = str(exc)

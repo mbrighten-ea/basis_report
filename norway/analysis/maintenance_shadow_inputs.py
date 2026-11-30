@@ -141,6 +141,34 @@ def validate_snapshot(snapshot):
                 raise ValueError("Failed retrieval must retain the fallback retrieval timestamp")
 
 
+def batched_production(connection, connection_error, fetch, priors, asof_query, start, end):
+    """One request for every exact production SID instead of one request each.
+
+    The previous sequential reads took 12-41 seconds for 21 series. The batch
+    keeps each SID, window and @asof unchanged and is all-or-nothing: unless it
+    returns exactly the requested SIDs, each once with points, it is discarded
+    and every source uses the existing single-series request, validation and
+    fallback. A partial batch could otherwise attribute points to the wrong SID.
+    """
+    identities = [prior["records"][0]["sid"] for prior in priors]
+    empty = {"records": {}}
+    if connection_error or len(identities) < 2 or any('"' in sid for sid in identities):
+        return empty
+    # Same exact-list form as norway.sources.metadata.
+    query = "sid=(" + ",".join('"' + sid + '"' for sid in identities) + ")@asof:" + asof_query
+    started = datetime.now(timezone.utc).isoformat()
+    try:
+        capture = fetch(connection, query, start=start, end=end, series_limit=len(identities) + 1)
+    except Exception:
+        return empty
+    returned = [record["sid"] for record in capture["records"]]
+    if (sorted(returned) != sorted(set(identities))
+            or not all(record["points"] for record in capture["records"])):
+        return empty
+    return {"records": {record["sid"]: record for record in capture["records"]}, "query": query, "retrieved_at": capture["retrieved_at"],
+            "started_at": started, "series_limit": len(identities) + 1, "requested": len(identities)}
+
+
 def refresh_snapshot(as_of, month, fallback=None, connection=None, fetch=fetch_records, *, include_dismissed=False):
     """Capture relevant records once, falling back per source with its old date.
 
@@ -193,6 +221,8 @@ def refresh_snapshot(as_of, month, fallback=None, connection=None, fetch=fetch_r
     # The source storage-as-of and recorded retrieval times remain timezone-aware.
     production_end = production_end.tz_convert("UTC").tz_localize(None).isoformat()
     snapshot["production"] = []
+    batch = batched_production(connection, connection_error, fetch, fallback["production"],
+                               asof_query, production_start, production_end)
     for prior in fallback["production"]:
         identity = prior["records"][0]["sid"]
         query = 'sid="' + identity + '" @asof:' + asof_query
@@ -203,7 +233,16 @@ def refresh_snapshot(as_of, month, fallback=None, connection=None, fetch=fetch_r
         try:
             if connection_error:
                 raise ConnectionError(connection_error)
-            capture = fetch(connection, query, start=production_start, end=production_end, series_limit=2)
+            if identity in batch["records"]:
+                # Same SID, window and storage as-of as the single-series request;
+                # the shared request is recorded so timings are not double counted.
+                capture = {"query": batch["query"], "retrieved_at": batch["retrieved_at"],
+                           "records": [batch["records"][identity]]}
+                attempt.update(started_at=batch["started_at"],
+                               request={**attempt["request"], "query": batch["query"],
+                                        "series_limit": batch["series_limit"], "batched_series": batch["requested"]})
+            else:
+                capture = fetch(connection, query, start=production_start, end=production_end, series_limit=2)
             if len(capture["records"]) != 1 or not capture["records"][0]["points"]:
                 raise ValueError("Empty production refresh")
             if capture["records"][0]["sid"] != identity:

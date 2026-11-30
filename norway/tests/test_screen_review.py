@@ -22,10 +22,14 @@ class ScreenReviewTests(unittest.TestCase):
         fig=ui.production_chart([],r['scenario_outlook'],self.calendar.d['forecast_mcm_d'],show_scenario=True,
             recommended_package={'selected_forecasts':{'A':1.},'recommended_total_mcm_d':-.5},
             simulation={'field_assumptions':[{'column':'A'}],'gassco_change_mcm_d':-.3})
-        self.assertEqual([t.name for t in fig.data],['Daily production','MTD average','Workbook forecast','Required remaining rate'])
-        self.assertEqual([t.line.color for t in fig.data],[ui.NAVY,ui.BLUE,ui.BLUE,ui.RED])
-        self.assertEqual([t.line.dash or 'solid' for t in fig.data],['solid','solid','dash','dot'])
-        self.assertEqual([len(t.x) for t in fig.data],[2,2,2,28])
+        # Spec: the workbook with selected fields is shown separately when the
+        # selection changes the total (-0.3 here); recommendations add no trace.
+        self.assertEqual([t.name for t in fig.data],['Daily production','MTD average','Workbook forecast',
+            'Required remaining rate',ui.FIELD_SCENARIO_LABEL])
+        self.assertEqual([t.line.color for t in fig.data],[ui.NAVY,ui.BLUE,ui.BLUE,ui.NAVY,ui.ADJUSTED])
+        self.assertEqual([t.line.dash or 'solid' for t in fig.data],['solid','solid','dash','dot','dashdot'])
+        self.assertEqual([len(t.x) for t in fig.data],[2,2,2,28,2])
+        self.assertAlmostEqual(fig.data[4].y[0],self.calendar.d['forecast_mcm_d']-.3)
         self.assertIn('full-month average',fig.data[2].hovertemplate)
         self.assertTrue(all(t.showlegend is not False for t in fig.data))
 
@@ -161,7 +165,7 @@ class ScreenReviewTests(unittest.TestCase):
         self.assertTrue(all(p['original_formula'] and not p['independent_observation'] for p in source['estimated_history']))
         chart=field_evidence.monthly_chart(field,'2026-11',field['case_review'])
         traces={t.name:t for t in chart.data}
-        estimated=traces['Estimated actuals']
+        estimated=traces['Workbook estimates']
         self.assertEqual(estimated.line.dash,'dash')
         self.assertEqual(estimated.marker.symbol,'circle-open')
         self.assertEqual(str(estimated.x[0])[:7],'2026-08')

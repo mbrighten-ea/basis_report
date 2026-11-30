@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import streamlit as st
 
-from norway import dashboard, field_scenarios, ui
+from norway import dashboard, field_scenarios, sources, ui
 from norway.workbooks import DEFAULT_STATE, ROOT, opened
 
 
@@ -30,7 +30,12 @@ def main():
     bundle, _, _ = inputs()
     if 'review_bundle' not in st.session_state:
         # Isolate per-session scenario state from cached replay inputs.
-        st.session_state['review_bundle'] = json.loads(json.dumps(bundle))
+        replay = json.loads(json.dumps(bundle))
+        # Pin maintenance notices to the capture's own cutoff. Without this, a
+        # "current" review reads notices as of today, so a 9 Nov replay could
+        # silently use a later live capture from the shared source cache.
+        replay['reporting_context']['manual_override'] = True
+        st.session_state['review_bundle'] = replay
 
     def current(state, previous, *args, **kwargs):
         return previous or st.session_state['review_bundle'], {}, None, False
@@ -52,7 +57,9 @@ def main():
          patch('norway.ui_session.pin_forecast'), \
          patch('norway.dashboard.opened', replay_opened), \
          patch('norway.maintenance_loading.ensure', side_effect=maintenance), \
-         patch('norway.sources.connection', side_effect=AssertionError('Offline replay queried provider')):
+         patch('norway.sources.connection', side_effect=AssertionError('Offline replay queried provider')), \
+         sources.read_policy(False):
+        # Offline policy: no live attempt and no new entries in the live .state store.
         dashboard.main()
         change = st.query_params.get('field_change')
         if change is not None and not st.session_state.get('_visual_scenario_applied'):

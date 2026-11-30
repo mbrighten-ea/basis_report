@@ -43,6 +43,11 @@ def test_technical_details_retain_full_field_inventory_and_unrounded_evidence():
     app=AppTest.from_function(show_evidence,args=(field,record,row)).run()
     assert not app.exception,list(app.exception)
     assert [e.label for e in app.expander]==['Evidence & technical details']
+    # Technical details render lazily; open the expander as the analyst would.
+    assert not app.json
+    app.session_state['field_evidence']=True
+    app.run()
+    assert not app.exception,list(app.exception)
     assert any(m.value=='**Recommendation evidence**' for m in app.markdown)
     audit=json.loads(app.json[0].value)
     assert audit['record']==record
@@ -85,10 +90,15 @@ def test_primary_evidence_has_three_or_four_bullets_and_full_details_remain(role
         case_ui.technical_details(field,record,{'reporting_month':'2026-10'},package=package)
     app=AppTest.from_function(render,args=(field,record,row,allocation)).run()
     assert not app.exception,list(app.exception)
+    assert not app.json  # technical details render only once opened
+    app.session_state['field_evidence']=True
+    app.run()
+    assert not app.exception,list(app.exception)
     primary=app.markdown[1].value
     assert 3<=len(primary.splitlines())<=4
     assert '**History:**' in primary and '**Limits:**' in primary
-    assert '**Recommendation:**' in primary
+    # Optional balancing is labelled as an optional allocation, not a recommendation.
+    assert ('**Optional allocation:**' if role=='optional balancing' else '**Recommendation:**') in primary
     assert '**Conditional changes:**' not in primary
     detail=app.expander[0]
     assert any('**Conditional changes:**' in m.value for m in detail.markdown)

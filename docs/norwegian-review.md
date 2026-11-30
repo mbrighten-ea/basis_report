@@ -2,6 +2,373 @@
 
 Active Production methodology: [Norway dashboard specification](NORWAY_DASHBOARD_SPEC.md). It supersedes earlier dated-calendar review calculations below; historical evidence remains unchanged.
 
+## Loading performance and batched notice refresh - 26 November 2026
+
+This implements the two optimisations proposed in the next section. The methodology,
+waterfall, eligibility and Excel baseline are unchanged. The monthly production SIDs
+in the maintenance refresh are now fetched in **one exact-list Shooju request**
+instead of 21 sequential ones. In a live read-only check, all 21 series came back in
+1.9 s, with points identical to a single-series read; earlier captures took 12–41 s.
+The batch is all-or-nothing. Any missing, duplicate, substituted, empty or failed
+series falls back to the original per-series requests, and every series keeps the
+same validation and receipt, with a `batched_series` count added.
+
+Pure maintenance workflow results are saved in `.state/workflow_cache/`. The key is
+the notice snapshot, workbook registration, observed dates, workflow version and a
+hash of the `norway` and `norway/analysis` sources. Entries are append-only and
+published atomically. A later session or restart with the same inputs takes 0.10 s
+instead of a full recalculation. Stubbed, incomplete or unreadable entries are never
+trusted. Formula address parsing is memoised. Actuals assembly no longer deep-copies
+the field registry. The header now shows the maintenance notice vintage, or that a
+retained capture is being used after a failed refresh.
+
+On a lighter host load, the offline cold render fell from 46.7 to 13.9 s, and warm
+reruns stay at about 0.4–0.5 s. The field analysis (about 5.5 s) is now the largest
+cold stage. It is deliberately not saved to disk: each entry is about 106 MB and
+changes with every notice capture, and `st.cache_data` already shares it within a
+running server. Current state and limitations: [STATUS.md](../STATUS.md).
+
+## Loading and notice-capture recovery - 26 November 2026
+
+Found an operational cache entry at 14:30 UTC with zero event records, no forecast
+month and an `AssertionError` refresh outcome. It had been stored as an available
+snapshot despite earlier verified captures containing 135 records. This was a
+source/fallback defect, not a numerical loss calculation introduced by the visual
+cleanup. Later successful captures are also retained; no historical record was
+deleted or rewritten.
+
+The workflow now restores the newest verified capture for the exact cache identity
+and selected cutoff, rejects wrong-month/future/empty evidence, and does not cache
+an empty refresh as success. Failed refreshes retain original source timestamps and
+show the retained-capture qualification. Context version 6 invalidates previously
+assembled empty live workflows; explicit historical replay remains unchanged.
+Missing notices produce one actionable warning rather than duplicate messages.
+Evidence-only field ranges show their basis and scope limitation, not a chain of
+internal diagnostics or irrelevant optional Excel-mapping messages. No eligibility
+rules, calculation boundaries, JSON scenario semantics or Excel files changed.
+
+Removed a deep copy of the entire field-review bundle during maintenance assembly
+and bypassed cache deserialization when field evidence identities already match.
+Added stage timing and `norway.analysis.profile_dashboard` for repeatable offline
+AppTest profiling; `--cpu` adds a diagnostic profiler and `--sources-only` inspects
+existing request receipts without running the dashboard.
+
+Latest non-CPU profile on the active local forecast: **33.8 seconds cold / 0.50
+seconds warm** AppTest wall time (dashboard body 31.9 / 0.49 seconds). Cold stages:
+field evidence 13.9 seconds, maintenance calculation 8.40 seconds, actuals assembly
+4.18 seconds and workbook refresh 2.15 seconds. Notice-cache reading was 0.011
+seconds; chart serialization calls were each under 0.01 seconds. Earlier runs
+varied with host load; these are diagnostics, not a controlled speedup percentage.
+Both latest offline renders had no exceptions or warning messages.
+
+Network is excluded from those measurements. The latest saved successful capture
+at 14:45 UTC records **35.0 seconds** of sequential monthly production requests
+inside the maintenance refresh alone; other successful captures ranged roughly
+12-41 seconds. Thus live-source refresh can dominate initial loading, while field
+construction is the largest remaining cached-input computation. The next useful
+optimization is batching those exact Shooju SIDs and reusing pure maintenance/field
+calculations by semantic input identity across sessions, rather than another visual
+redesign. Neither batching nor a new source/cache policy is implemented here.
+
+Validation: 125 focused tests and 51 subtests passed, seven private-reference checks
+skipped, and the previously documented missing-target legacy replay deselected.
+Nine focused notice-recovery/presentation checks passed after the final message
+cleanup. User browser rendering and fresh live-source latency remain unverified.
+Restart the dashboard process to load changed modules (file watching is disabled).
+Restart point: `fix/norway-independent-adjustments` at `ab57571`; changes are
+uncommitted/unpushed and the pre-existing staged index is preserved. No upstream
+is configured. Continue with the existing forecast/scenario state; do not reload
+or activate another workbook merely to pick up this fix.
+
+## Dashboard simplification — 26 November 2026
+
+Applied the 25 November visual preferences to the existing workbench. Removed the
+Flows page and route, retaining its read-only inputs, backend accounting and legacy
+history. Reviews now contains only saved production/maintenance scenario loading
+and ChatGPT JSON export/upload/import. Manual Excel attestations, decision forms,
+proposal/history tables and raw evidence panels are removed from that page; stored
+records and exported evidence are preserved. Imported production changes still
+populate the shared Production/Fields scenario, never Excel.
+
+Production uses one compact numerical context line instead of four KPI metrics,
+unbordered paired charts, the unchanged six-component waterfall and field editor.
+Material independent suggestions and active selections receive default focus;
+Search and Show all eligible fields expose other choices without clearing hidden
+selections. Removed duplicate selected-field lists and routine source narration.
+Fields technical evidence, Production sources and historical maintenance displays
+now compute only when opened. Reviews assembles its evidence handoff only on export.
+Maintenance keeps the daily outlook, restriction allocations, explicit overrides
+and save action, without the former forensic tables. Missing-input, conditional
+mapping and stale-capture qualifications remain visible where consequential.
+
+Chart inspection checks continuous actuals without ordinary markers, a visible
+singleton observation, retained gaps/estimates/scenarios and the future-only unknown
+maintenance allowance. Paired plots use the same 340px layout and tighter margins;
+display formatting never changes precise signed edits or calculation inputs.
+
+Validation: final focused regression run passed **96 tests and 34 subtests**;
+seven absent private-reference benchmarks were skipped and the known older
+national-target replay was explicitly deselected. Coverage includes all four
+pages, JSON upload/load/export, unchanged workbook hashes, signed-input precision,
+reset, hidden selections, working search/show-all, lazy disclosures, retained
+maintenance controls and chart/data semantics. Both working-tree and staged
+`git diff --check` pass. The broader attempt exposed
+12 maintenance replay setup errors from missing
+`outputs/norway_review/norway-2026-11_2026-11-12_09-15.json`, plus the existing private
+November replay assertion that subtracts from an unavailable national target.
+Neither missing evidence nor that older numerical expectation has been fabricated
+or relaxed. Browser rendering, legend wrapping and narrow-screen layout await the
+analyst's visual review; no browser was launched.
+
+Restart point: branch `fix/norway-independent-adjustments`, HEAD `ab57571`.
+Pre-existing staged/unstaged work and the 28-file index are preserved. This cleanup
+is unstaged, uncommitted and not pushed; Git author identity remains unconfigured
+and no push is authorised. Restart `launch_norway_review.cmd` to reload all changed
+modules, then inspect the four-page workflow in the browser.
+
+Dashboard-only JSON scenarios (26 November 2026). The analyst clarified that
+imports should map proposed field changes directly throughout the dashboard;
+Excel must never be modified. Feedback schema 1.2 accepts exact field identities
+and signed net monthly-average `adjustment_mcm_d`, not Excel input cells. The
+analysis export includes a context-bound `adjustment_import_template`. Import
+validates the entire document before saving proposals, including existing field,
+aggregate and physical constraints. Load imported scenario installs that shared
+field workspace for Production and Fields. Reset remains reversible.
+Calculation reads the immutable dashboard snapshot: original Excel files may be
+missing or changed, and are never edited or saved. Saved context/hash checks
+still prevent applying the JSON to a different forecast baseline. Legacy cell
+imports retain their original input semantics but their freshly verified outputs
+now restore dashboard choices without requiring current Excel input recipes.
+The reported IndexError was reproduced: an executable net-field scenario may
+legitimately have an empty Excel-mapping list. Generic legacy restoration now
+skips empty/missing mappings instead of indexing them; imported scenarios use
+their verified output/workspace path. No exception masking was added.
+Validation: 62 focused tests and 17 subtests passed; seven absent private-reference
+benchmarks were skipped. Coverage includes missing/changed original Excel files,
+empty/missing Excel recipes, signed/zero field changes, duplicate/unknown fields,
+non-finite values, physical bounds, context mismatch and atomic rejection. AppTest
+uploads schema 1.2 JSON, loads over a prior scenario, checks Production totals,
+tables and waterfall and Fields chart/editor, validates the exported template,
+and verifies Reset and unchanged source-workbook hashes. Dashboard-only proposals
+cannot attest Excel application or publication. Browser rendering is not checked.
+This follow-up remains unstaged on `fix/norway-independent-adjustments`, base
+`ab57571`; prior staged and layout-compatibility changes are preserved. No commit
+or push, and no original workbook or accepted-live-snapshot write.
+
+Satellite-split layout compatibility (26 November 2026). The new analyst workbook
+splits the old Skarv satellite group into Alve Nord (GN), Idun Nord (GO) and Ørn
+(GP), shifting the subsequent columns by two. A narrow, header-checked adapter
+now supports both this layout and the original pinned snapshots. Production
+forecast/volume, cached actual MTD, aggregate discovery, publication arithmetic,
+maintenance sensitivities and both input and net-field scenarios use the actual
+layout addresses. Forecast HP466 reconciles to 327.6805354839014 mcm/d, not the
+unrelated HN y/y cell. Current-month actuals come from HR466. Full field analysis
+maps each satellite to its own source identity and unique +1 national coefficient;
+each retains conditional net-field scenario accounting. Eirin remains inspect-only
+because its existing commissioning/host-scope gates are unresolved, not because
+of column placement. The source workbook was verified unchanged. Reload forecast
+is still an explicit analyst acceptance; no live state was activated by this fix.
+The compatibility guard rejects unrecognised shifted layouts rather than guessing.
+
+Validation: 41 focused layout, dashboard/AppTest, saved-review, import, field-editor
+and date-workflow tests passed with 10 subtests. A further 45 calendar, maintenance
+and review tests passed; 11 private-reference tests were skipped. The existing
+current-analyst-workbook load test passed using disposable copies with networking
+disabled, and aggregate/publication caches reconciled. The separate older refresh
+AppTest still expects `15.5 mcm/d` instead of the existing `15.50 mcm/d` metric
+format; that unrelated assertion is unchanged. Browser rendering was not inspected.
+
+Restart: `fix/norway-independent-adjustments`, base `ab57571`. Prior staged
+changes are preserved; this compatibility follow-up is unstaged and uncommitted.
+No push is authorised and the previously missing Git author identity is unchanged.
+
+Imported-scenario loading (26 November 2026). Imported proposals previously
+retained `kind=imported`, so the saved-review loader neither recalculated them as
+production/flows nor populated the shared field draft. Reviews now offers
+**Load imported scenario** beside the saved-scenario selector. It revalidates the
+original workbook identity, source-file status and supported numeric controls,
+then recalculates rather than trusting saved predictions. Production imports
+restore signed field choices and selections in their exact saved workbook/date
+context; the front Production table, totals, charts and waterfall and Fields
+history/editor use that same draft. Loading replaces that context's selected
+production scenario, retains the unchanged workbook reference, and stays a
+proposal, not acceptance, Excel application or publication. Replay does not
+fetch newer actuals. Invalid imports leave the active draft untouched.
+No-change imports clear the production selection. Destination imports restore
+Flows controls and clear any unrelated provisional supply preview.
+The import action now reruns Reviews so newly imported proposals are immediately
+available in the Saved scenario selector, without a separate browser refresh.
+
+Loader validation: 72 tests and 10 subtests passed across review persistence,
+import validation, workbench state, shared field accounting and AppTest page
+navigation. Seven private-reference workbook benchmarks were skipped because
+their source files are absent. The UI test imports JSON, loads over a prior
+selection, checks the front Production metric/table/waterfall and Fields chart
+and editor, preserves the active draft after a failed load, and verifies Reset.
+Other checks cover grouped positive/negative/zero changes, no-change imports,
+recalculation instead of trusting saved predictions, unchanged proposal status
+and source workbooks, stale sources, unverifiable legacy imports, and visible
+Flows controls without provisional supply. Browser rendering remains the
+analyst's final review. Restart on `fix/norway-independent-adjustments`, base
+`ab575716`; the patch remains uncommitted because Git author identity is absent,
+with no push or source/forecast publication.
+
+Follow-up: independent suggestions and field sources (26 November 2026). The
+analyst approved broadening beyond demonstrable workbook errors to reasonable
+evidence-based field adjustments. Suggested change and default draft values now
+come only from the field's own judgement, not the national residual. Consistent
+reported operating references can support a conservative conditional revision;
+the exact rule and retained safeguards are in the dashboard specification.
+A separate Residual scenario (optional) table shows target-sized alternatives,
+trying larger cases first within existing evidence tiers. Below-0.05 mcm/d changes
+are not proposed automatically. Manual edits, selected fields and exclusions
+survive refresh; Apply stays unticked for new suggestions. With an unknown
+national target, independent corrections and field ranges remain usable;
+optional national allocation is unavailable, not invented.
+
+Field actuals previously came from the workbook's `NPD_raw` cache. The new
+monthly adapter prefers the existing NPD marketed-gas family through Shooju,
+checks definition/units/lifecycle and exact workbook-mapped field/group members,
+and replaces only corresponding completed-month history/estimates. Both the
+national daily measure and original workbook forecast remain unchanged.
+Opening/Refresh actuals loads this evidence once, not on chart/table reruns.
+Latest reported field observations, workbook estimates and source fallback are
+separately identified. See [field source boundary](norway-production-actuals.md).
+
+The 26 November 10:26 UTC source read returned 139 field identities. Duva's
+latest reported month is September (3.4252333333333334 mcm/d via Shooju);
+October remains the workbook estimate (3.1535761486627827 mcm/d). The current
+accepted workbook and cached field observations yield five executable independent
+suggestions: Edvard Grieg -0.7155925323996172, Marulk -0.5800956910288413,
+Mikkel -0.16058965675234838, Ivar Aasen +0.057185461121873504 and Duva
++0.2452026138540333 mcm/d. Their aggregate is -1.1538898052049262 mcm/d,
+despite the positive national target: they are not residual-matching suggestions.
+After selecting those five independent changes, the optional residual scenario
+adds ten other fields, taking the combined total
+to +4.303739223386856 mcm/d against the previously verified national target
++4.303739223386848. Its numerical residual is below 1e-14 mcm/d, not evidence
+that those optional field assumptions are correct. Neither view applies changes automatically.
+The optional preview and Fill remainder share the same calculation from current
+selected fields/exclusions; unselected independent suggestions are not assumed applied.
+
+Follow-up validation: 189 tests and 41 subtests passed across the new field-source
+boundary, source/forecast distinction, actuals refresh/navigation, independent
+recommendations in both directions, target invariance, separate optional scenario,
+manual/exclusion retention, full-page field controls, recovery and range
+accounting, monthly review, maintenance loading and production charts.
+Supplementary checks passed: 23 state/materiality/range and exact-notice tests,
+then 79 field-source, recommendation, state and table checks including retained
+Shooju evidence after a failed refresh. The complete saved-input monthly replay
+again returned +4.303739223386848 mcm/d with no unresolved components.
+Broader checks retain older mismatches: optional-allocation evidence expects
+"Recommendation" rather than "Optional allocation"; a screen test expects four
+traces although selected-workbook output makes five; and a cache-identity fixture
+omits required workbook sources. No assertions were weakened. The two older
+private-replay limits recorded below remain. Browser rendering still requires
+the analyst's review.
+
+Dashboard adjustment availability (26 November 2026). Field ranges remain
+visible when the monthly adjustment target is unavailable. The Production
+table retains conditional scenario endpoints and explicitly labels any
+investigative evidence used when a scenario endpoint is absent. Additional
+fields without executable national accounting appear in a read-only evidence
+table. Selected changes remain usable; an unknown target or residual stays
+unavailable and Fill remainder stays disabled. The warning identifies the
+actual unresolved input.
+
+The live blocker was Sleipner `2026-379` revision 002, published 24 November
+at 19:24:28 CET: 6.1 mcm/d unavailable capacity from 24 November 05:00 UTC
+to 26 November 05:00 UTC. The analyst explicitly approved applying the existing
+conditional seven-feed D7A assumption at alpha=1.00 to this notice on
+26 November. The matcher now admits that exact revision, interval and capacity
+triplet alongside the previously approved `2026-378` revision 001. Other
+notices, revisions, intervals, capacities or changed feed references remain
+blocked. Transit is excluded and confirmed physical attribution remains null.
+The workflow context version advances so existing sessions recalculate their
+saved notice capture with this approved scope.
+
+Offline verification with the active workbook registration
+`c6fdd28145f5546b1709c3c7fd4bfd3058d8f41c87f4628e0e9428740f679cdc`,
+actuals through 24 November (retrieved 26 November at 09:51:30 UTC), and notices
+retrieved at 09:56:58 UTC produced a complete six-component review. Workbook
+forecast 319.7776353053569 mcm/d; current deviation +3.0794480279764116;
+known-maintenance contribution +1.4703488206827677; future unknown outages
+-0.24605762527233116; adjustment target +4.303739223386848. With no selected
+fields the residual equals that target, and the conditional monthly outlook
+is 324.08137452874377 mcm/d. No source refresh or workbook edit was needed.
+Final browser rendering remains for the analyst to review.
+
+Monthly adjustment blocker (27 November 2026). The adjustment became unavailable
+again for three new inputs, none from stale cache or code error:
+
+- Sleipner `2026-379` revision 003 (published 25 November 19:46 CET) extends
+  the end of revision 002 by 24 h to 27 November 05:00 UTC. Capacities, asset
+  and start are unchanged.
+- Troll `2026-380` revision 002 is internally inconsistent: technical 137.3 −
+  available 121.3 = 16, while unavailable is 17 mcm/d.
+- The 27 November workbook registration (`315b8e26…`) moves Eirin to column GT
+  and replaces its hard-coded 1.438 with a depletion formula (1.021715). This
+  changes the seven-feed D7A reference from 14.681454 to 14.265169 mcm/d.
+
+The exact-revision, capacity-identity and reference gates block these correctly.
+The only implementation defect was that the warning did not name the
+unresolved change. The warning now states:
+
+- the revision, interval, capacity and reference differences from the reviewed
+  D7A scope;
+- the inconsistent capacity values.
+
+Reasons are joined as sentences. No gate or methodology changed.
+
+Robust maintenance adjustment (27 November 2026, later). The analyst authorised
+three changes. The calculation is otherwise unchanged:
+
+- Duration-only revisions of reviewed D7A events are admitted automatically, and
+  the loss is recalculated.
+- The D7A reference is the validated current-workbook seven-feed total.
+- Troll `2026-380` provisionally uses the notified 17 mcm/d, with the 16 mcm/d
+  sensitivity.
+
+The latest capture gives a target of +1.814801 and an outlook of
+324.374020 mcm/d. The 23 and 26 November approved captures are unchanged.
+Rules and uncertainty classes are in
+[the shadow contract](maintenance-shadow-contract.md); evidence is in `STATUS.md`.
+
+The resolution requires analyst approval; options and quantified exposure are in
+`STATUS.md`. If all three items are admitted, the target is +1.819 mcm/d when
+Troll uses the notified available capacity, or +1.815 when it uses the notified
+unavailable capacity.
+
+Outdated assertions from the 26 November simplification were updated to its
+accepted behaviour. This includes the three older mismatches noted above:
+
+- the "Optional allocation" heading;
+- the five-trace production chart;
+- the cache-identity fixture's workbook sources.
+
+The replay harness now pins notices to the capture cutoff and runs offline.
+
+Validation on branch `fix/norway-independent-adjustments` (base `ab575716`):
+68 focused tests and 17 subtests passed across field-range availability,
+selection/Reset with an unknown target, monthly accounting, allocation,
+maintenance loading, production charts and both approved D7A notices. The
+new notice contributes 12.2 mcm over its two-day interval; unrelated stream
+ledgers match the prior calculation. Altered notice revisions, intervals,
+capacities and additional unreviewed notices are rejected. `git diff --check`
+passed. Existing NumPy timedelta deprecation warnings remain.
+
+Two older private-replay assertions still fail: the accepted-forecast test
+assumes a numeric target where its saved inputs now yield None, and the Fields
+maintenance-control test expects superseded disclosure text. Both failures
+were reproduced with the pre-patch Production and allocation code loaded from
+the base commit. They are outside this fix; the full repository suite was not
+run. Resume from this branch and use the current input checkpoint above for
+the analyst's visual review.
+The completed patch is staged but uncommitted: Git rejected the commit because
+no author identity is configured in this execution context. No identity settings
+were changed and nothing was pushed. Restart from base `ab575716` plus the staged
+changes on this branch; commit after the approved author identity is available.
+
 Morning checkpoint (23 November 2026). With actuals through 22 November and
 the analyst-approved Sleipner D7A assumption for `2026-378` only, the
 conditional outlook is **322.799142 mcm/d** against the registered workbook's
@@ -190,39 +557,30 @@ coverage does not verify source finality or gas-day alignment. If the maintenanc
 capture is later than the last production date, capacity cards use the existing
 reconciled production window rather than the capture's shorter source window.
 
-**Flows** retains its own workbook supply baseline, destination controls,
-route-headroom checks and exact nonlinear rebalancer. A production/flows supply
-mismatch appears as compact source information; it does not silently replace
-either source definition. Its optional supply scenarios and manual controls are
-unchanged. No flows model is migrated to Shooju.
+The former **Flows** page has been removed. Backend flow accounting, the workbook
+supply baseline, immutable source snapshots and legacy scenario history remain
+unchanged. The flows workbook is still a read-only actuals/input source.
 
 ### Reviews, decisions and Excel
 
-**Reviews** holds local drafts and analyst decisions; using it is optional during
-normal field investigation. Earlier named-recommendation records remain readable.
+**Reviews** contains saved production/maintenance drafts and JSON exchange only.
 **Open saved review and scenario** reopens the saved source/date context and
 revalidates its controls. A historical field scenario that cannot be represented
 safely by current evidence remains readable and is not silently activated.
 
-- **Record decision** appends the selected accepted/rejected/revised status and
-  reason, or records a manual application/submission attestation where offered.
-  It does not write Excel or verify publication. For a maintenance draft only,
-  accepting or revising also validates and activates its saved maintenance controls.
-- **Use saved maintenance assumptions** activates a compatible maintenance draft
-  without replacing field adjustments or the operating baseline.
+- **Load imported scenario** loads checked field changes into the shared dashboard
+  scenario. **Open saved review and scenario** also restores saved maintenance
+  assumptions where applicable. Loading is not acceptance or publication.
 - **Export analysis for ChatGPT** prepares a downloadable JSON evidence handoff,
   including active simulation, selected maintenance assumptions, workbook identity
   and previous decisions. It saves a new local evidence run, preserving old runs.
-- **Import proposed adjustments** checks the returned JSON against reporting period,
+- **Proposed adjustments file → Import as new proposals** checks JSON against reporting period,
   workbook hashes and permitted inputs, then saves new proposals in Reviews.
   Importing is not application, approval or publication.
-- If justified, change and refresh Excel manually outside this application. Place
-  the updated workbooks in `excel_files/`; the dashboard captures and validates
-  their new contents automatically. **Verify manually changed snapshot** compares
-  the latest registered workbook controls and predicted outputs with a saved
-  production/flows proposal. A matching result records verification; it still
-  does not verify publication. Maintenance drafts have no equivalent Excel edit
-  to verify through this button.
+- Decision forms, manual Excel attestations, verification controls and review
+  history tables are no longer shown. Stored history is preserved in the export.
+  All adjustments remain dashboard-only. **Settings → Reload forecast** explicitly
+  accepts a changed read-only workbook baseline; page visits never replace it.
 
 If a workbook is missing, incomplete or incompatible, the dashboard labels the
 last verified context and identifies the failed activation. A production/flows
